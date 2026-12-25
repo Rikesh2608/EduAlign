@@ -1,3 +1,4 @@
+import argparse
 import json
 import re
 from pathlib import Path
@@ -170,8 +171,22 @@ def load_page_records(path):
 
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parent.parent.parent
-    in_path = project_root / "data" / "interim" / "ocr_sample.jsonl"
-    out_path = project_root / "data" / "processed" / "questions_sample.json"
+
+    arg_parser = argparse.ArgumentParser(description="Parse OCR JSONL into exam JSON.")
+    arg_parser.add_argument(
+        "--input",
+        type=Path,
+        default=project_root / "data" / "interim" / "ocr_sample.jsonl",
+    )
+    arg_parser.add_argument(
+        "--output",
+        type=Path,
+        default=project_root / "data" / "processed" / "questions_sample.json",
+    )
+    args = arg_parser.parse_args()
+
+    in_path = args.input if args.input.is_absolute() else project_root / args.input
+    out_path = args.output if args.output.is_absolute() else project_root / args.output
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     page_records = load_page_records(in_path)

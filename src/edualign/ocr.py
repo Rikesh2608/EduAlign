@@ -2,6 +2,7 @@ import json
 import re
 from pathlib import Path
 
+import argparse
 import cv2
 import numpy as np
 import pymupdf
@@ -130,6 +131,28 @@ def extract_pages_to_jsonl(pdf_path, out_path, start_idx=4, end_idx=8):
 
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parent.parent.parent
-    pdf_path = project_root / "11_2025_GE_WITH_GS_GRP_II_IIA.pdf"
-    out_path = project_root / "data" / "interim" / "ocr_sample.jsonl"
-    extract_pages_to_jsonl(pdf_path, out_path, start_idx=4, end_idx=8)
+
+    arg_parser = argparse.ArgumentParser(description="Extract exam PDF pages via OCR.")
+    arg_parser.add_argument(
+        "--pdf",
+        type=Path,
+        default=project_root / "11_2025_GE_WITH_GS_GRP_II_IIA.pdf",
+    )
+    arg_parser.add_argument("--start-page", type=int, default=5)
+    arg_parser.add_argument("--end-page", type=int, default=9)
+    arg_parser.add_argument(
+        "--out",
+        type=Path,
+        default=project_root / "data" / "interim" / "ocr_sample.jsonl",
+    )
+    args = arg_parser.parse_args()
+
+    pdf_path = args.pdf if args.pdf.is_absolute() else project_root / args.pdf
+    out_path = args.out if args.out.is_absolute() else project_root / args.out
+
+    extract_pages_to_jsonl(
+        pdf_path,
+        out_path,
+        start_idx=args.start_page - 1,
+        end_idx=args.end_page - 1,
+    )
