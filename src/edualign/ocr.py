@@ -113,7 +113,7 @@ def extract_pages_to_jsonl(pdf_path, out_path, start_idx=4, end_idx=8):
 
             if output.txts:
                 triples = list(zip(output.boxes, output.txts, output.scores))
-                lines = filter_english_exam_lines(group_into_lines(triples))
+                lines = group_into_lines(triples)
                 avg_conf = round(sum(output.scores) / len(output.scores), 4)
             else:
                 lines = []

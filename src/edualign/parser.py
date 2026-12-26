@@ -49,11 +49,48 @@ def _finalize_question(q, exam_name=None, exam_year=None, source_pdf=None):
     return result
 
 
+QUESTION_START_RE = re.compile(
+    r"^(\d{1,3})\.\s*([A-Za-z\"'(].*|\d+\s+[A-Za-z].*)"
+)
+TAMIL_RESET_RE = re.compile(r"^\d{1,3}\.\s*(?:[A-Za-z\"'(]|\d+\s+[A-Za-z])")
+NON_EXAM_PAGE_RE = re.compile(
+    r"IMPORTANT INSTRUCTIONS|Question Booklet|SPACE FOR ROUGH WORK|TAMIL VERSION OF THE ABOVE",
+    re.IGNORECASE,
+)
 OPTION_START_RE = re.compile(
     r"^(?:\(([A-E])\)|\(([A-E])(?=\s|\d|\(|Answer)|([A-E])(?=\s*\())\s*(.*)"
 )
 OPTION_SPLIT_RE = re.compile(r"\s+(?=\([A-E](?:\)|\s|\d|\(|Answer)|[A-E]\s*\()")
 NEXT_COL_OPTION = {"A": "B", "C": "D"}
+
+
+def filter_english_exam_lines(lines):
+    """Drop footers and Tamil repeat blocks while keeping all English/math questions."""
+    filtered = []
+    in_tamil_block = False
+
+    for line in lines:
+        if re.search(r"CCSE\d|\[Turn over", line, re.IGNORECASE):
+            continue
+
+        if in_tamil_block:
+            if TAMIL_RESET_RE.match(line):
+                in_tamil_block = False
+            else:
+                continue
+
+        filtered.append(line)
+
+        if re.search(r"answer\s*not\s*known", line, re.IGNORECASE):
+            in_tamil_block = True
+
+    return filtered
+
+
+def _is_non_exam_page(lines):
+    """Return True for cover, instructions, or rough-work pages."""
+    joined = "\n".join(lines)
+    return bool(NON_EXAM_PAGE_RE.search(joined))
 
 
 def parse_questions_from_pages(
@@ -66,31 +103,39 @@ def parse_questions_from_pages(
     questions = []
     current_question = None
     current_option = None
+    max_q_seen = 0
 
     for page_rec in page_records:
+        raw_lines = page_rec.get("lines", [])
+        if _is_non_exam_page(raw_lines):
+            continue
+
         page_num = page_rec.get("pdf_page")
         page_conf = page_rec.get("avg_confidence")
 
-        for raw_line in page_rec.get("lines", []):
+        for raw_line in filter_english_exam_lines(raw_lines):
             line = raw_line.strip()
             if not line:
                 continue
 
-            q_match = re.match(r"^(\d{1,3})\.\s+(.*)", line)
+            q_match = QUESTION_START_RE.match(line)
             if q_match:
                 q_num = int(q_match.group(1))
-                is_new_question = (
+                is_valid_order = 1 <= q_num <= 200 and q_num > max_q_seen and (
+                    max_q_seen == 0 or q_num <= max_q_seen + 10
+                )
+                ready_for_next = (
                     current_question is None
                     or len(current_question["option_lines"]) > 0
-                    or q_num == current_question["question_number"] + 1
                 )
-                if is_new_question:
+                if is_valid_order and ready_for_next:
                     if current_question is not None:
                         questions.append(
                             _finalize_question(
                                 current_question, exam_name, exam_year, source_pdf
                             )
                         )
+                    max_q_seen = q_num
                     current_question = {
                         "question_number": q_num,
                         "question_lines": [q_match.group(2).strip()],
