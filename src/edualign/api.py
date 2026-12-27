@@ -1,7 +1,6 @@
 import json
 import os
 import tempfile
-from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,13 +15,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from src.edualign.chunker import chunk_document_pages
 from src.edualign.db import (
     ExamQuestion,
-    build_question_id_map,
     create_db_engine,
-    get_document,
     init_db,
-    list_documents,
     list_questions,
-    save_document_mappings,
     seed_exam_questions,
 )
 from src.edualign.dense import (
@@ -42,7 +37,6 @@ class AppContainer:
     """Holds long-lived database, vector index, model, and retriever instances."""
 
     session_factory: sessionmaker[Session]
-    question_id_map: dict[tuple[str, int, int], int]
     retriever: Any
     model: Any
     dense_index: DenseQdrantIndex | None
@@ -58,7 +52,6 @@ class MapTextRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
     subject: str | None = Field(default=None)
     min_score: float = Field(default=DEFAULT_MIN_SCORE, ge=0.0, le=1.0)
-    save: bool = Field(default=True)
 
 
 def create_production_container(project_root: Path | None = None) -> AppContainer:
@@ -71,7 +64,6 @@ def create_production_container(project_root: Path | None = None) -> AppContaine
     session_factory = init_db(engine)
     with session_factory() as session:
         seed_exam_questions(session, questions)
-        qmap = build_question_id_map(session)
 
     model = load_embedding_model(DEFAULT_MODEL_NAME)
     dense_idx = DenseQdrantIndex(root / "data" / "qdrant", DEFAULT_COLLECTION)
@@ -80,7 +72,6 @@ def create_production_container(project_root: Path | None = None) -> AppContaine
 
     return AppContainer(
         session_factory=session_factory,
-        question_id_map=qmap,
         retriever=retriever,
         model=model,
         dense_index=dense_idx,
@@ -250,7 +241,6 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     @application.post("/map/text")
     def map_text(
         payload: MapTextRequest,
-        db: Session = Depends(get_db),
         c: AppContainer = Depends(get_container),
     ) -> dict[str, Any]:
         clean = " ".join(payload.text.split())
@@ -288,20 +278,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             subject=payload.subject,
             min_score=payload.min_score,
         )
-        doc_id = None
-        if payload.save:
-            saved = save_document_mappings(
-                db,
-                filename=payload.title,
-                file_type="text",
-                total_pages=1,
-                chunk_results=mapped,
-                question_id_map=c.question_id_map,
-            )
-            doc_id = saved.id
 
         return {
-            "document_id": doc_id,
             "filename": payload.title,
             "file_type": "text",
             "total_pages": 1,
@@ -317,7 +295,6 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         min_score: float = Form(default=DEFAULT_MIN_SCORE),
         start_page: int | None = Form(default=None),
         end_page: int | None = Form(default=None),
-        db: Session = Depends(get_db),
         c: AppContainer = Depends(get_container),
     ) -> dict[str, Any]:
         if not 1 <= top_k <= 20:
@@ -368,89 +345,16 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 min_score=min_score,
             )
             file_type = "pdf" if ext == ".pdf" else "image"
-            saved = save_document_mappings(
-                db,
-                filename=filename,
-                file_type=file_type,
-                total_pages=len(pages),
-                chunk_results=mapped,
-                question_id_map=c.question_id_map,
-            )
         finally:
             if tmp_path is not None and tmp_path.exists():
                 os.unlink(tmp_path)
 
         return {
-            "document_id": saved.id,
             "filename": filename,
             "file_type": file_type,
             "total_pages": len(pages),
             "num_chunks": len(mapped),
             "chunks": _format_chunk_response(mapped),
-        }
-
-    @application.get("/documents")
-    def get_documents(
-        limit: int = Query(default=20, ge=1, le=100),
-        db: Session = Depends(get_db),
-    ) -> list[dict[str, Any]]:
-        docs = list_documents(db, limit=limit)
-        return [
-            {
-                "document_id": d.id,
-                "filename": d.filename,
-                "file_type": d.file_type,
-                "total_pages": d.total_pages,
-                "num_chunks": d.num_chunks,
-                "created_at": d.created_at.isoformat(),
-            }
-            for d in docs
-        ]
-
-    @application.get("/documents/{document_id}")
-    def get_document_detail(
-        document_id: int,
-        db: Session = Depends(get_db),
-    ) -> dict[str, Any]:
-        doc = get_document(db, document_id)
-        if doc is None:
-            raise HTTPException(status_code=404, detail="Document not found")
-
-        grouped: dict[int, dict[str, Any]] = {}
-        matches_by_chunk: dict[int, list[dict[str, Any]]] = defaultdict(list)
-        for m in doc.mappings:
-            if m.chunk_index not in grouped:
-                grouped[m.chunk_index] = {
-                    "chunk_id": m.chunk_id,
-                    "section": m.section,
-                    "chunk_type": "main",
-                    "page_start": m.page_start,
-                    "page_end": m.page_end,
-                    "word_count": len(m.chunk_text.split()),
-                    "text": m.chunk_text,
-                }
-            matches_by_chunk[m.chunk_index].append(
-                {
-                    "score": round(float(m.score), 4),
-                    "bm25_rank": m.bm25_rank,
-                    "dense_rank": m.dense_rank,
-                    "matched_window": m.matched_window,
-                    "question": m.question.to_dict(),
-                }
-            )
-
-        chunks_out = [
-            {**grouped[idx], "matches": matches_by_chunk[idx]}
-            for idx in sorted(grouped)
-        ]
-        return {
-            "document_id": doc.id,
-            "filename": doc.filename,
-            "file_type": doc.file_type,
-            "total_pages": doc.total_pages,
-            "num_chunks": doc.num_chunks,
-            "created_at": doc.created_at.isoformat(),
-            "chunks": chunks_out,
         }
 
     return application

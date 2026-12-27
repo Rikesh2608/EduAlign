@@ -24,9 +24,9 @@ EduAlign maps textbook chapters, study notes, or scanned textbook pages/images t
    - Evaluated Cross-Encoder reranking (`BAAI/bge-reranker-base`, `cross-encoder/ms-marco-MiniLM-L-6-v2`) in `reranker.py` / `scripts/compare_approaches.py` and kept disabled by default based on empirical accuracy and CPU latency benchmarks.
 
 4. **Database, API & Web UI (`src/edualign/db.py`, `src/edualign/api.py`, `frontend/`)**
-   - **SQLAlchemy** relational storage (`data/edualign.db` SQLite by default; PostgreSQL-ready via `EDUALIGN_DATABASE_URL`) storing `exam_questions`, `uploaded_documents`, and `mapping_results`.
-   - **FastAPI** endpoints: `/health`, `/subjects`, `/questions`, `/map/text`, `/map/upload`, `/documents`, `/documents/{id}`.
-   - **React + Vite UI:** upload `.pdf`/`.png`/`.jpg` (with optional page range) or paste text, filter by subject and minimum relevance cutoff, inspect matched sentence highlights, browse saved sessions, and search the question bank.
+   - **SQLAlchemy** relational storage (`data/edualign.db` SQLite by default; PostgreSQL-ready via `EDUALIGN_DATABASE_URL`) storing `exam_questions`.
+   - **FastAPI** stateless mapping & browse endpoints: `/health`, `/subjects`, `/questions`, `/map/text`, `/map/upload`.
+   - **React + Vite UI:** upload `.pdf`/`.png`/`.jpg` (with optional page range) or paste text, filter by subject and minimum relevance cutoff, inspect matched sentence highlights, and search the question bank.
 
 ---
 

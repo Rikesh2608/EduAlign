@@ -1,7 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  fetchDocumentDetail,
-  fetchDocuments,
   fetchHealth,
   fetchQuestions,
   fetchSubjects,
@@ -125,10 +123,6 @@ export default function App() {
   const [activeChunkIdx, setActiveChunkIdx] = useState(0);
   const [hoveredMatchIdx, setHoveredMatchIdx] = useState(0);
 
-  // Saved sessions state
-  const [documents, setDocuments] = useState([]);
-  const [docsBusy, setDocsBusy] = useState(false);
-
   // Question bank browser state
   const [bankSubject, setBankSubject] = useState("");
   const [bankSearch, setBankSearch] = useState("");
@@ -149,13 +143,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (tab === "history") {
-      setDocsBusy(true);
-      fetchDocuments()
-        .then((rows) => setDocuments(rows))
-        .catch(() => {})
-        .finally(() => setDocsBusy(false));
-    } else if (tab === "bank") {
+    if (tab === "bank") {
       loadQuestionBank(bankSubject, bankSearch);
     }
   }, [tab]);
@@ -212,22 +200,6 @@ export default function App() {
     }
   }
 
-  async function handleOpenSavedDocument(docId) {
-    setMappingError("");
-    setMappingBusy(true);
-    setTab("map");
-    try {
-      const detail = await fetchDocumentDetail(docId);
-      setMappedDoc(detail);
-      setActiveChunkIdx(0);
-      setHoveredMatchIdx(0);
-    } catch (err) {
-      setMappingError(err.message);
-    } finally {
-      setMappingBusy(false);
-    }
-  }
-
   const activeChunk = mappedDoc?.chunks?.[activeChunkIdx] || null;
   const activeMatch = activeChunk?.matches?.[hoveredMatchIdx] || activeChunk?.matches?.[0] || null;
 
@@ -245,12 +217,6 @@ export default function App() {
             onClick={() => setTab("map")}
           >
             Map Textbook
-          </button>
-          <button
-            className={`tab-btn ${tab === "history" ? "active" : ""}`}
-            onClick={() => setTab("history")}
-          >
-            Saved Sessions
           </button>
           <button
             className={`tab-btn ${tab === "bank" ? "active" : ""}`}
@@ -496,63 +462,6 @@ export default function App() {
               </section>
             )}
           </>
-        )}
-
-        {tab === "history" && (
-          <section className="card">
-            <div className="pane-header">
-              <h2>Saved Mapping Sessions</h2>
-              <button
-                className="ghost-btn"
-                onClick={() => {
-                  setDocsBusy(true);
-                  fetchDocuments()
-                    .then(setDocuments)
-                    .finally(() => setDocsBusy(false));
-                }}
-              >
-                Refresh
-              </button>
-            </div>
-            {docsBusy ? (
-              <p className="muted-note">Loading saved sessions...</p>
-            ) : documents.length === 0 ? (
-              <p className="muted-note">
-                No uploaded textbooks or mapped passages saved yet. Run a mapping first!
-              </p>
-            ) : (
-              <table className="list-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Document</th>
-                    <th>Type</th>
-                    <th>Pages</th>
-                    <th>Chunks</th>
-                    <th>Created (UTC)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {documents.map((d) => (
-                    <tr
-                      key={d.document_id}
-                      className="row-click"
-                      onClick={() => handleOpenSavedDocument(d.document_id)}
-                    >
-                      <td>#{d.document_id}</td>
-                      <td>
-                        <strong>{d.filename}</strong>
-                      </td>
-                      <td>{d.file_type}</td>
-                      <td>{d.total_pages}</td>
-                      <td>{d.num_chunks}</td>
-                      <td>{d.created_at.slice(0, 19).replace("T", " ")}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </section>
         )}
 
         {tab === "bank" && (

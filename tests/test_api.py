@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from src.edualign.api import AppContainer, create_app
 from src.edualign.bm25 import BM25Index, question_to_text
-from src.edualign.db import build_question_id_map, create_db_engine, init_db, seed_exam_questions
+from src.edualign.db import create_db_engine, init_db, seed_exam_questions
 from src.edualign.hybrid import HybridRetriever
 
 
@@ -72,14 +72,12 @@ class TestEduAlignAPI(unittest.TestCase):
         session_factory = init_db(engine)
         with session_factory() as session:
             seed_exam_questions(session, self.questions)
-            qmap = build_question_id_map(session)
 
         bm25 = BM25Index([question_to_text(q) for q in self.questions])
         fake_dense = _FakeDenseIndex(self.questions)
         retriever = HybridRetriever(self.questions, fake_dense, bm25_index=bm25)
         container = AppContainer(
             session_factory=session_factory,
-            question_id_map=qmap,
             retriever=retriever,
             model=_FakeModel(),
             dense_index=None,
@@ -111,7 +109,7 @@ class TestEduAlignAPI(unittest.TestCase):
         qnums = [q["question_number"] for q in data["items"]]
         self.assertIn(132, qnums)
 
-    def test_map_text_and_document_history(self):
+    def test_map_text_and_negative_control(self):
         res = self.client.post(
             "/map/text",
             json={
@@ -123,21 +121,9 @@ class TestEduAlignAPI(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 200)
         payload = res.json()
-        self.assertIsNotNone(payload["document_id"])
         self.assertEqual(payload["num_chunks"], 1)
         top_qnums = [m["question"]["question_number"] for m in payload["chunks"][0]["matches"]]
         self.assertIn(132, top_qnums)
-
-        docs_res = self.client.get("/documents")
-        self.assertEqual(docs_res.status_code, 200)
-        self.assertEqual(len(docs_res.json()), 1)
-
-        detail_res = self.client.get(f"/documents/{payload['document_id']}")
-        self.assertEqual(detail_res.status_code, 200)
-        self.assertEqual(detail_res.json()["chunks"][0]["matches"][0]["question"]["question_number"], top_qnums[0])
-
-        missing_res = self.client.get("/documents/99999")
-        self.assertEqual(missing_res.status_code, 404)
 
         unmatched_res = self.client.post(
             "/map/text",
@@ -146,7 +132,6 @@ class TestEduAlignAPI(unittest.TestCase):
                 "text": "Schrodinger quantum wave equations and Planck constant.",
                 "top_k": 3,
                 "min_score": 0.45,
-                "save": False,
             },
         )
         self.assertEqual(unmatched_res.status_code, 200)

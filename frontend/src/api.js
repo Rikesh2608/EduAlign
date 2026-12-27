@@ -36,7 +36,7 @@ export async function fetchQuestions({ subject = "", search = "", limit = 20, of
   return handleJson(res);
 }
 
-export async function mapText({ title, text, topK = 5, subject = "", minScore = 0.40, save = true }) {
+export async function mapText({ title, text, topK = 5, subject = "", minScore = 0.40 }) {
   const res = await fetch(`${API_BASE}/map/text`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -46,7 +46,6 @@ export async function mapText({ title, text, topK = 5, subject = "", minScore = 
       top_k: Number(topK),
       subject: subject || null,
       min_score: Number(minScore),
-      save,
     }),
   });
   return handleJson(res);
@@ -65,15 +64,5 @@ export async function mapUpload({ file, topK = 5, subject = "", minScore = 0.40,
     method: "POST",
     body: form,
   });
-  return handleJson(res);
-}
-
-export async function fetchDocuments() {
-  const res = await fetch(`${API_BASE}/documents`);
-  return handleJson(res);
-}
-
-export async function fetchDocumentDetail(documentId) {
-  const res = await fetch(`${API_BASE}/documents/${documentId}`);
   return handleJson(res);
 }
