@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DEFAULT_GEMINI_MODEL = os.getenv("EDUALIGN_GEMINI_MODEL", "gemini-2.5-flash")
+DEFAULT_GEMINI_MODEL = os.getenv("EDUALIGN_GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 VERDICT_CORE = "core_match"
@@ -112,7 +112,14 @@ def verify_chunk_matches_with_gemini(
             resp = httpx.post(url, params={"key": resolved_key}, json=payload, timeout=timeout)
 
         if resp.status_code != 200:
-            return matches, f"Gemini API returned HTTP {resp.status_code}; showing Stage-1 matches."
+            err_msg = f"HTTP {resp.status_code}"
+            try:
+                api_err = resp.json().get("error", {}).get("message")
+                if api_err:
+                    err_msg = f"HTTP {resp.status_code}: {api_err[:140]}"
+            except Exception:
+                pass
+            return matches, f"Gemini API returned {err_msg}; showing Stage-1 matches."
 
         data = resp.json()
         raw_text = data["candidates"][0]["content"]["parts"][0]["text"]

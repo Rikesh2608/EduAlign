@@ -21,7 +21,7 @@ EduAlign maps textbook chapters, study notes, or scanned textbook pages/images t
    - **Lexical:** Okapi BM25 with stopword filtering and query-term deduplication.
    - **Semantic:** `BAAI/bge-m3` (`1024`-d cosine vectors) persisted in local **Qdrant** (`data/qdrant/`).
    - **Fusion & Filtering:** 0.5 full-chunk + 0.5 2-sentence-window **MaxSim + Convex Score Fusion** (`0.7 * dense + 0.3 * bm25`) for ranking + a calibrated **`0.40` relevance confidence gate** (`P@3 = 0.769`, `nDCG@5 = 0.876` unfiltered) to curb passing mentions and return exact matched sentence spans (`matched_window`).
-   - **Optional AI Verifier (`verifier.py`):** Toggleable Stage-2 judge powered by `gemini-2.5-flash` (free tier via `GEMINI_API_KEY`) that classifies candidates as `core_match`, `partial_match`, or `irrelevant` with a 1-sentence reason.
+   - **Optional AI Verifier (`verifier.py`):** Toggleable Stage-2 judge powered by `gemini-3.5-flash-lite` (free tier via `GEMINI_API_KEY`) that classifies candidates as `core_match`, `partial_match`, or `irrelevant` with a 1-sentence reason.
    - Evaluated Cross-Encoder reranking (`BAAI/bge-reranker-base`, `cross-encoder/ms-marco-MiniLM-L-6-v2`) in `reranker.py` / `scripts/compare_approaches.py` and kept disabled by default based on empirical accuracy and CPU latency benchmarks.
 
 4. **Database, API & Web UI (`src/edualign/db.py`, `src/edualign/api.py`, `frontend/`)**
