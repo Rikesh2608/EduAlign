@@ -213,6 +213,7 @@ if __name__ == "__main__":
                 r["question"]["question_number"]
                 for r in hybrid.search(
                     c["query"],
+                    query_vector=q_vecs[c["id"]],
                     window_vectors=win_vecs[c["id"]],
                     top_k=5,
                     fusion="convex",
@@ -223,6 +224,7 @@ if __name__ == "__main__":
                 r["question"]["question_number"]
                 for r in hybrid.search(
                     c["query"],
+                    query_vector=q_vecs[c["id"]],
                     window_vectors=win_vecs[c["id"]],
                     top_k=5,
                     fusion="convex",

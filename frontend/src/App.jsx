@@ -69,11 +69,17 @@ function PdfActions({ sourcePdf, pageNumber }) {
 }
 
 function QuestionMatchCard({ match, rank, isActive, onHover }) {
-  const { question, score, bm25_rank, dense_rank, matched_window } = match;
+  const { question, score, bm25_rank, dense_rank, matched_window, ai_verdict, ai_reason } = match;
   const scoreClass = score >= 0.6 ? "high" : score >= 0.45 ? "mid" : "";
   const optionEntries = Object.entries(question.options || {}).sort(([a], [b]) =>
     a.localeCompare(b)
   );
+  const verdictLabel =
+    ai_verdict === "core_match"
+      ? "Core Match"
+      : ai_verdict === "partial_match"
+        ? "Partial Match"
+        : null;
 
   return (
     <article
@@ -87,6 +93,11 @@ function QuestionMatchCard({ match, rank, isActive, onHover }) {
             #{rank} · Q{question.question_number}
           </span>
           <span className={`badge ${scoreClass}`}>Score {score.toFixed(2)}</span>
+          {verdictLabel && (
+            <span className={`badge ${ai_verdict === "core_match" ? "high" : "mid"}`}>
+              {verdictLabel}
+            </span>
+          )}
           <span className="badge">
             {question.exam_name} ({question.exam_year})
           </span>
@@ -123,6 +134,12 @@ function QuestionMatchCard({ match, rank, isActive, onHover }) {
         </div>
       )}
 
+      {ai_reason && (
+        <div className="ai-reason-box">
+          <strong>Gemini alignment check:</strong> {ai_reason}
+        </div>
+      )}
+
       <PdfActions sourcePdf={question.source_pdf} pageNumber={question.page_number} />
     </article>
   );
@@ -145,6 +162,9 @@ export default function App() {
   const [subjectFilter, setSubjectFilter] = useState("");
   const [topK, setTopK] = useState(5);
   const [minScore, setMinScore] = useState(0.40);
+  const [aiVerify, setAiVerify] = useState(false);
+  const [includePartial, setIncludePartial] = useState(true);
+  const [geminiApiKey, setGeminiApiKey] = useState("");
   const [mappingBusy, setMappingBusy] = useState(false);
   const [progress, setProgress] = useState({ percent: 0, message: "", completed: 0, total: 0 });
   const [mappingError, setMappingError] = useState("");
@@ -164,6 +184,9 @@ export default function App() {
       .then((data) => {
         setHealth(data);
         setHealthError("");
+        if (data?.gemini_configured) {
+          setAiVerify(true);
+        }
       })
       .catch((err) => setHealthError(err.message));
 
@@ -236,6 +259,9 @@ export default function App() {
           minScore,
           startPage,
           endPage,
+          aiVerify,
+          includePartial,
+          geminiApiKey,
           onProgress: (evt) =>
             setProgress({
               percent: evt.percent ?? 0,
@@ -254,6 +280,9 @@ export default function App() {
           topK,
           subject: subjectFilter,
           minScore,
+          aiVerify,
+          includePartial,
+          geminiApiKey,
           onProgress: (evt) =>
             setProgress({
               percent: evt.percent ?? 0,
@@ -441,6 +470,54 @@ export default function App() {
                 )}
               </div>
 
+              <div className="ai-panel">
+                <label className="ai-toggle">
+                  <input
+                    type="checkbox"
+                    checked={aiVerify}
+                    onChange={(e) => setAiVerify(e.target.checked)}
+                  />
+                  <span>AI Verify with Gemini 2.5 Flash (filters passing-mention false positives)</span>
+                </label>
+
+                {aiVerify && (
+                  <>
+                    <select
+                      value={includePartial ? "partial" : "core"}
+                      onChange={(e) => setIncludePartial(e.target.value === "partial")}
+                      style={{
+                        border: "1px solid var(--border)",
+                        borderRadius: "7px",
+                        padding: "0.35rem 0.6rem",
+                        font: "inherit",
+                        fontSize: "0.84rem",
+                      }}
+                    >
+                      <option value="partial">Keep Core + Partial Matches</option>
+                      <option value="core">Core Matches Only (Strict)</option>
+                    </select>
+
+                    {!health?.gemini_configured && (
+                      <input
+                        type="password"
+                        placeholder="Paste Gemini API Key (or set GEMINI_API_KEY in .env)"
+                        value={geminiApiKey}
+                        onChange={(e) => setGeminiApiKey(e.target.value)}
+                        style={{
+                          minWidth: "280px",
+                          flex: "1",
+                          border: "1px solid var(--border)",
+                          borderRadius: "7px",
+                          padding: "0.38rem 0.65rem",
+                          font: "inherit",
+                          fontSize: "0.84rem",
+                        }}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+
               <div className="action-bar">
                 <button className="primary-btn" type="submit" disabled={mappingBusy}>
                   {mappingBusy ? `Mapping (${progress.percent}%)...` : "Find Matching Exam Questions"}
@@ -531,6 +608,11 @@ export default function App() {
                     </span>
                   </div>
                   <div className="matches-stack">
+                    {activeChunk?.ai_warning && (
+                      <div className="error-banner" style={{ marginTop: 0 }}>
+                        {activeChunk.ai_warning}
+                      </div>
+                    )}
                     {activeChunk?.matches?.length > 0 ? (
                       activeChunk.matches.map((match, mIdx) => (
                         <QuestionMatchCard

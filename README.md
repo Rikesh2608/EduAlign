@@ -17,10 +17,11 @@ EduAlign maps textbook chapters, study notes, or scanned textbook pages/images t
    - Handles both digital multi-column PDFs (reordering columns, filtering repeated running headers/footers, separating sidebars) and scanned PDFs / image uploads via `RapidOCR` fallback.
    - Splits content at sentence boundaries into overlapping ~220-word chunks (`40`-word overlap) with section-heading context (`58` chunks extracted from NCERT Class 10 History Ch. 2).
 
-3. **Hybrid Retrieval Engine (`src/edualign/bm25.py`, `src/edualign/dense.py`, `src/edualign/hybrid.py`, `src/edualign/reranker.py`)**
+3. **Hybrid Retrieval Engine (`src/edualign/bm25.py`, `src/edualign/dense.py`, `src/edualign/hybrid.py`, `src/edualign/verifier.py`, `src/edualign/reranker.py`)**
    - **Lexical:** Okapi BM25 with stopword filtering and query-term deduplication.
    - **Semantic:** `BAAI/bge-m3` (`1024`-d cosine vectors) persisted in local **Qdrant** (`data/qdrant/`).
-   - **Fusion & Filtering:** 2-sentence sliding-window **MaxSim + Convex Score Fusion** (`0.7 * dense + 0.3 * bm25`) for ranking + a calibrated **`0.40` relevance confidence gate** to suppress out-of-domain false positives and return exact matched sentence spans (`matched_window`).
+   - **Fusion & Filtering:** 0.5 full-chunk + 0.5 2-sentence-window **MaxSim + Convex Score Fusion** (`0.7 * dense + 0.3 * bm25`) for ranking + a calibrated **`0.40` relevance confidence gate** (`P@3 = 0.769`, `nDCG@5 = 0.876` unfiltered) to curb passing mentions and return exact matched sentence spans (`matched_window`).
+   - **Optional AI Verifier (`verifier.py`):** Toggleable Stage-2 judge powered by `gemini-2.5-flash` (free tier via `GEMINI_API_KEY`) that classifies candidates as `core_match`, `partial_match`, or `irrelevant` with a 1-sentence reason.
    - Evaluated Cross-Encoder reranking (`BAAI/bge-reranker-base`, `cross-encoder/ms-marco-MiniLM-L-6-v2`) in `reranker.py` / `scripts/compare_approaches.py` and kept disabled by default based on empirical accuracy and CPU latency benchmarks.
 
 4. **Database, API & Web UI (`src/edualign/db.py`, `src/edualign/api.py`, `frontend/`)**
@@ -41,11 +42,11 @@ EduAlign maps textbook chapters, study notes, or scanned textbook pages/images t
 | Method | P@3 | R@3 | P@5 | R@5 | MRR | nDCG@5 | Time (13 queries) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `BM25` | 0.513 | 0.795 | 0.353 | 0.872 | 0.846 | 0.782 | `0.04s` |
-| `BGE-M3 Dense` | 0.487 | 0.782 | 0.323 | 0.846 | 0.846 | 0.772 | `0.06s` |
-| `Hybrid RRF` | 0.513 | 0.808 | 0.338 | 0.885 | 0.923 | 0.834 | `0.13s` |
-| `Hybrid Convex` | 0.513 | 0.808 | 0.369 | **0.936** | **0.962** | **0.887** | `0.21s` |
-| `MaxSim + Convex` | 0.538 | **0.833** | 0.369 | **0.936** | 0.910 | 0.872 | `1.17s` |
-| `MaxSim + Gate(0.4)` *(UI default)* | **0.705** | 0.731 | **0.631** | 0.731 | 0.885 | 0.747 | `1.00s` |
+| `BGE-M3 Dense` | 0.487 | 0.782 | 0.323 | 0.846 | 0.846 | 0.772 | `0.03s` |
+| `Hybrid RRF` | 0.513 | 0.808 | 0.338 | 0.885 | 0.923 | 0.834 | `0.07s` |
+| `Hybrid Convex` | 0.513 | **0.808** | 0.369 | **0.936** | **0.962** | **0.887** | `0.10s` |
+| `MaxSim + Convex` | 0.513 | **0.808** | 0.369 | **0.936** | 0.923 | 0.876 | `0.61s` |
+| `MaxSim + Gate(0.4)` *(Stage 1 default)* | **0.769** | 0.705 | **0.769** | 0.705 | 0.885 | 0.728 | `0.66s` |
 
 ---
 

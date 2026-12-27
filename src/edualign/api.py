@@ -29,6 +29,7 @@ from src.edualign.dense import (
 )
 from src.edualign.hybrid import HybridRetriever
 from src.edualign.textbook import IMAGE_EXTS, extract_document_pages
+from src.edualign.verifier import resolve_gemini_api_key, verify_chunk_matches_with_gemini
 
 ALLOWED_UPLOAD_EXTS = {".pdf"} | IMAGE_EXTS
 
@@ -54,6 +55,9 @@ class MapTextRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
     subject: str | None = Field(default=None)
     min_score: float = Field(default=DEFAULT_MIN_SCORE, ge=0.0, le=1.0)
+    ai_verify: bool = Field(default=False)
+    include_partial: bool = Field(default=True)
+    gemini_api_key: str | None = Field(default=None)
 
 
 def create_production_container(project_root: Path | None = None) -> AppContainer:
@@ -112,6 +116,8 @@ def _serialize_match(match: dict[str, Any]) -> dict[str, Any]:
         "bm25_rank": match.get("bm25_rank"),
         "dense_rank": match.get("dense_rank"),
         "matched_window": match.get("matched_window"),
+        "ai_verdict": match.get("ai_verdict"),
+        "ai_reason": match.get("ai_reason"),
         "question": {
             "exam_name": q["exam_name"],
             "exam_year": q["exam_year"],
@@ -132,6 +138,9 @@ def _map_single_chunk(
     top_k: int,
     subject: str | None,
     min_score: float,
+    ai_verify: bool = False,
+    include_partial: bool = True,
+    gemini_api_key: str | None = None,
 ) -> dict[str, Any]:
     hits = container.retriever.search(
         chunk["search_text"],
@@ -142,6 +151,15 @@ def _map_single_chunk(
         min_score=min_score,
         subject=subject,
     )
+    ai_warning = None
+    if ai_verify and hits:
+        hits, ai_warning = verify_chunk_matches_with_gemini(
+            section=chunk["section"],
+            chunk_text=chunk["text"],
+            matches=hits,
+            api_key=gemini_api_key,
+            include_partial=include_partial,
+        )
     return {
         "chunk_id": chunk["chunk_id"],
         "section": chunk["section"],
@@ -150,6 +168,7 @@ def _map_single_chunk(
         "page_end": chunk["page_end"],
         "word_count": chunk["word_count"],
         "text": chunk["text"],
+        "ai_warning": ai_warning,
         "matches": hits,
     }
 
@@ -160,8 +179,23 @@ def _map_chunks(
     top_k: int,
     subject: str | None,
     min_score: float = DEFAULT_MIN_SCORE,
+    ai_verify: bool = False,
+    include_partial: bool = True,
+    gemini_api_key: str | None = None,
 ) -> list[dict[str, Any]]:
-    return [_map_single_chunk(ch, container, top_k, subject, min_score) for ch in chunks]
+    return [
+        _map_single_chunk(
+            ch,
+            container,
+            top_k,
+            subject,
+            min_score,
+            ai_verify=ai_verify,
+            include_partial=include_partial,
+            gemini_api_key=gemini_api_key,
+        )
+        for ch in chunks
+    ]
 
 
 def _prepare_text_chunks(payload: MapTextRequest) -> list[dict[str, Any]]:
@@ -239,13 +273,17 @@ def _iter_chunk_progress_events(
     subject: str | None,
     min_score: float,
     base_percent: int = 15,
+    ai_verify: bool = False,
+    include_partial: bool = True,
+    gemini_api_key: str | None = None,
 ):
     total = len(chunks)
+    action_label = "Matching & verifying" if ai_verify else "Matching"
     yield _ndjson_line(
         {
             "type": "progress",
             "stage": "chunked",
-            "message": f"Prepared {total} chunk{'s' if total != 1 else ''} from {total_pages} page{'s' if total_pages != 1 else ''}. Matching questions...",
+            "message": f"Prepared {total} chunk{'s' if total != 1 else ''} from {total_pages} page{'s' if total_pages != 1 else ''}. {action_label} questions...",
             "completed": 0,
             "total": total,
             "percent": base_percent,
@@ -253,13 +291,24 @@ def _iter_chunk_progress_events(
     )
     mapped = []
     for idx, ch in enumerate(chunks, start=1):
-        mapped.append(_map_single_chunk(ch, container, top_k, subject, min_score))
+        mapped.append(
+            _map_single_chunk(
+                ch,
+                container,
+                top_k,
+                subject,
+                min_score,
+                ai_verify=ai_verify,
+                include_partial=include_partial,
+                gemini_api_key=gemini_api_key,
+            )
+        )
         pct = base_percent + int(((100 - base_percent) * idx) / max(1, total))
         yield _ndjson_line(
             {
                 "type": "progress",
                 "stage": "matching",
-                "message": f"Matched chunk {idx} of {total}: {ch.get('section') or ch['chunk_id']}",
+                "message": f"{action_label} chunk {idx} of {total}: {ch.get('section') or ch['chunk_id']}",
                 "completed": idx,
                 "total": total,
                 "percent": min(99 if idx < total else 100, pct),
@@ -290,6 +339,7 @@ def _format_chunk_response(mapped_chunks: list[dict[str, Any]]) -> list[dict[str
             "page_end": c["page_end"],
             "word_count": c["word_count"],
             "text": c["text"],
+            "ai_warning": c.get("ai_warning"),
             "matches": [_serialize_match(m) for m in c["matches"]],
         }
         for c in mapped_chunks
@@ -335,6 +385,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             "model": c.model_name,
             "sql_questions": sql_count,
             "qdrant_vectors": qdrant_count,
+            "gemini_configured": resolve_gemini_api_key() is not None,
         }
 
     @application.get("/subjects")
@@ -451,6 +502,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             top_k=payload.top_k,
             subject=payload.subject,
             min_score=payload.min_score,
+            ai_verify=payload.ai_verify,
+            include_partial=payload.include_partial,
+            gemini_api_key=payload.gemini_api_key,
         )
         return {
             "filename": payload.title,
@@ -478,6 +532,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 subject=payload.subject,
                 min_score=payload.min_score,
                 base_percent=10,
+                ai_verify=payload.ai_verify,
+                include_partial=payload.include_partial,
+                gemini_api_key=payload.gemini_api_key,
             )
 
         return StreamingResponse(event_stream(), media_type="application/x-ndjson")
@@ -490,6 +547,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         min_score: float = Form(default=DEFAULT_MIN_SCORE),
         start_page: int | None = Form(default=None),
         end_page: int | None = Form(default=None),
+        ai_verify: bool = Form(default=False),
+        include_partial: bool = Form(default=True),
+        gemini_api_key: str | None = Form(default=None),
         c: AppContainer = Depends(get_container),
     ) -> dict[str, Any]:
         if not 1 <= top_k <= 20:
@@ -519,6 +579,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             top_k=top_k,
             subject=normalized_subject,
             min_score=min_score,
+            ai_verify=ai_verify,
+            include_partial=include_partial,
+            gemini_api_key=gemini_api_key,
         )
         return {
             "filename": filename,
@@ -536,6 +599,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         min_score: float = Form(default=DEFAULT_MIN_SCORE),
         start_page: int | None = Form(default=None),
         end_page: int | None = Form(default=None),
+        ai_verify: bool = Form(default=False),
+        include_partial: bool = Form(default=True),
+        gemini_api_key: str | None = Form(default=None),
         c: AppContainer = Depends(get_container),
     ) -> StreamingResponse:
         if not 1 <= top_k <= 20:
@@ -588,6 +654,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 subject=normalized_subject,
                 min_score=min_score,
                 base_percent=20,
+                ai_verify=ai_verify,
+                include_partial=include_partial,
+                gemini_api_key=gemini_api_key,
             )
 
         return StreamingResponse(event_stream(), media_type="application/x-ndjson")

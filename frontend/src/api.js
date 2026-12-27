@@ -104,6 +104,9 @@ export async function mapTextStream({
   topK = 5,
   subject = "",
   minScore = 0.40,
+  aiVerify = false,
+  includePartial = true,
+  geminiApiKey = "",
   onProgress,
 }) {
   const res = await fetch(`${API_BASE}/map/text/stream`, {
@@ -115,6 +118,9 @@ export async function mapTextStream({
       top_k: Number(topK),
       subject: subject || null,
       min_score: Number(minScore),
+      ai_verify: Boolean(aiVerify),
+      include_partial: Boolean(includePartial),
+      gemini_api_key: geminiApiKey.trim() || null,
     }),
   });
   return readNdjsonStream(res, onProgress);
@@ -127,15 +133,21 @@ export async function mapUploadStream({
   minScore = 0.40,
   startPage = "",
   endPage = "",
+  aiVerify = false,
+  includePartial = true,
+  geminiApiKey = "",
   onProgress,
 }) {
   const form = new FormData();
   form.append("file", file);
   form.append("top_k", String(topK));
   form.append("min_score", String(minScore));
+  form.append("ai_verify", String(Boolean(aiVerify)));
+  form.append("include_partial", String(Boolean(includePartial)));
   if (subject) form.append("subject", subject);
   if (String(startPage).trim()) form.append("start_page", String(startPage).trim());
   if (String(endPage).trim()) form.append("end_page", String(endPage).trim());
+  if (geminiApiKey.trim()) form.append("gemini_api_key", geminiApiKey.trim());
 
   const res = await fetch(`${API_BASE}/map/upload/stream`, {
     method: "POST",

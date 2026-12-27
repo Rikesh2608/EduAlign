@@ -242,6 +242,69 @@ class TestEduAlignAPI(unittest.TestCase):
         self.assertEqual(up_events[-1]["type"], "result")
         self.assertEqual(up_events[-1]["data"]["total_pages"], 2)
 
+    def test_gemini_verifier_filtering_and_fallback(self):
+        from src.edualign.verifier import verify_chunk_matches_with_gemini
+
+        sample_matches = [
+            {"score": 0.60, "question": {"question_number": 182, "subject": "GS", "question_text": "Non-Cooperation League", "options": {"A": "Justice Party"}}},
+            {"score": 0.55, "question": {"question_number": 132, "subject": "GS", "question_text": "Chronological: (1) Civil disobedience (2) Sepoy", "options": {"A": "(4),(3),(2),(1)"}}},
+            {"score": 0.45, "question": {"question_number": 108, "subject": "GS", "question_text": "Chronological: (1) Communal Award (2) Gandhi Irwin", "options": {"A": "..."}}},
+        ]
+
+        # 1. Missing API key falls back gracefully without dropping Stage-1 matches
+        kept_no_key, warn = verify_chunk_matches_with_gemini(
+            "1.3 Why Non-cooperation?", "Non-cooperation text", sample_matches, api_key=""
+        )
+        self.assertEqual(len(kept_no_key), 3)
+        self.assertIsNotNone(warn)
+
+        # 2. Mocked Gemini response filters irrelevant & respects include_partial
+        class _FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            [
+                                                {"question_number": 182, "verdict": "core_match", "reason": "Directly discusses Non-Cooperation."},
+                                                {"question_number": 132, "verdict": "irrelevant", "reason": "Only a passing hypothetical mention of civil disobedience."},
+                                                {"question_number": 108, "verdict": "partial_match", "reason": "Covers Gandhi-Irwin among 4 listed events."},
+                                            ]
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+
+        kept_partial, warn2 = verify_chunk_matches_with_gemini(
+            "1.3 Why Non-cooperation?",
+            "Non-cooperation text",
+            sample_matches,
+            api_key="dummy-key",
+            include_partial=True,
+            http_post=lambda *a, **kw: _FakeResp(),
+        )
+        self.assertIsNone(warn2)
+        self.assertEqual([m["question"]["question_number"] for m in kept_partial], [182, 108])
+        self.assertEqual(kept_partial[0]["ai_verdict"], "core_match")
+
+        kept_core_only, _ = verify_chunk_matches_with_gemini(
+            "1.3 Why Non-cooperation?",
+            "Non-cooperation text",
+            sample_matches,
+            api_key="dummy-key",
+            include_partial=False,
+            http_post=lambda *a, **kw: _FakeResp(),
+        )
+        self.assertEqual([m["question"]["question_number"] for m in kept_core_only], [182])
+
 
 if __name__ == "__main__":
     unittest.main()

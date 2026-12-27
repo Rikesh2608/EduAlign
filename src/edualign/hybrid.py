@@ -161,6 +161,7 @@ class HybridRetriever:
         candidate_k: int = 50,
         fusion: str = "convex",
         use_maxsim: bool = True,
+        window_weight: float = 0.5,
         dense_weight: float = 0.7,
         rrf_k: int = 60,
         min_score: float = 0.0,
@@ -169,8 +170,12 @@ class HybridRetriever:
         """Run BM25 + Qdrant Dense retrieval and return top_k fused results."""
         if fusion not in {"convex", "rrf"}:
             raise ValueError("fusion must be 'convex' or 'rrf'")
+        if not 0.0 <= window_weight <= 1.0:
+            raise ValueError("window_weight must be between 0.0 and 1.0")
 
         windows = make_sentence_windows(query, window_size=2) if use_maxsim else [query]
+        chunk_vec: list[float] | None = query_vector
+
         if window_vectors is not None:
             if len(window_vectors) != len(windows):
                 windows = [query] * len(window_vectors)
@@ -181,15 +186,50 @@ class HybridRetriever:
         else:
             if model is None:
                 raise ValueError("Provide model, query_vector, or window_vectors for dense search")
-            vecs = model.encode(windows, batch_size=16, normalize_embeddings=True).tolist()
+            if use_maxsim:
+                encoded = model.encode(
+                    [query] + windows,
+                    batch_size=16,
+                    normalize_embeddings=True,
+                ).tolist()
+                chunk_vec = encoded[0]
+                vecs = encoded[1:]
+            else:
+                vecs = model.encode(windows, batch_size=16, normalize_embeddings=True).tolist()
+                chunk_vec = vecs[0]
 
         dense_pool_k = len(self.questions) if fusion == "convex" else candidate_k
-        dense_hits, best_windows = self._dense_candidates(
+        win_hits, best_windows = self._dense_candidates(
             windows,
             vecs,
             candidate_k=dense_pool_k,
             subject=subject,
         )
+
+        # Blend full-chunk topic similarity with MaxSim window similarity to curb passing mentions
+        if use_maxsim and chunk_vec is not None and window_weight < 1.0 and vecs != [chunk_vec]:
+            chunk_hits = self.dense_index.search_vector(
+                chunk_vec,
+                top_k=dense_pool_k,
+                subject=subject,
+            )
+            chunk_map = {idx: score for idx, score, _ in chunk_hits}
+            win_map = dict(win_hits)
+            all_dense_ids = set(chunk_map) | set(win_map)
+            dense_hits = sorted(
+                (
+                    (
+                        idx,
+                        (1.0 - window_weight) * chunk_map.get(idx, 0.0)
+                        + window_weight * win_map.get(idx, 0.0),
+                    )
+                    for idx in all_dense_ids
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )
+        else:
+            dense_hits = win_hits
+
         bm25_hits = self._bm25_candidates(
             query,
             candidate_k=None if fusion == "convex" else candidate_k,
