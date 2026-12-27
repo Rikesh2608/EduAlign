@@ -1,0 +1,629 @@
+import { useEffect, useState } from "react";
+import {
+  fetchDocumentDetail,
+  fetchDocuments,
+  fetchHealth,
+  fetchQuestions,
+  fetchSubjects,
+  mapText,
+  mapUpload,
+} from "./api.js";
+
+const SAMPLE_PASSAGE = {
+  title: "3.1 The Salt March and the Civil Disobedience Movement",
+  text:
+    "Mahatma Gandhi found in salt a powerful symbol that could unite the nation. " +
+    "On 31 January 1930, he sent a letter to Viceroy Irwin stating eleven demands. " +
+    "Irwin was unwilling to negotiate. So Mahatma Gandhi started his famous salt march " +
+    "accompanied by 78 of his trusted volunteers. In such a situation, Mahatma Gandhi once " +
+    "again decided to call off the movement and entered into a pact with Irwin on 5 March 1931.",
+};
+
+function HighlightedChunkText({ text, matchedWindow }) {
+  if (!matchedWindow) {
+    return <p className="chunk-body">{text}</p>;
+  }
+  const cleanSpan = matchedWindow.includes(": ")
+    ? matchedWindow.slice(matchedWindow.indexOf(": ") + 2).trim()
+    : matchedWindow.trim();
+
+  if (!cleanSpan) {
+    return <p className="chunk-body">{text}</p>;
+  }
+
+  const idx = text.indexOf(cleanSpan);
+  if (idx === -1) {
+    return <p className="chunk-body">{text}</p>;
+  }
+
+  return (
+    <p className="chunk-body">
+      {text.slice(0, idx)}
+      <mark>{text.slice(idx, idx + cleanSpan.length)}</mark>
+      {text.slice(idx + cleanSpan.length)}
+    </p>
+  );
+}
+
+function QuestionMatchCard({ match, rank, isActive, onHover }) {
+  const { question, score, bm25_rank, dense_rank, matched_window } = match;
+  const scoreClass = score >= 0.6 ? "high" : score >= 0.45 ? "mid" : "";
+  const optionEntries = Object.entries(question.options || {}).sort(([a], [b]) =>
+    a.localeCompare(b)
+  );
+
+  return (
+    <article
+      className={`match-card ${isActive ? "highlighted" : ""}`}
+      onMouseEnter={onHover}
+      onClick={onHover}
+    >
+      <div className="match-head">
+        <div className="match-badges">
+          <span className="badge accent">
+            #{rank} · Q{question.question_number}
+          </span>
+          <span className={`badge ${scoreClass}`}>Score {score.toFixed(2)}</span>
+          <span className="badge">
+            {question.exam_name} ({question.exam_year})
+          </span>
+          <span className="badge">{question.subject}</span>
+          <span className="badge">PDF p.{question.page_number}</span>
+        </div>
+        <div className="match-badges">
+          <span className="badge">BM25 #{bm25_rank ?? "—"}</span>
+          <span className="badge">Dense #{dense_rank ?? "—"}</span>
+        </div>
+      </div>
+
+      <p className="question-stem">{question.question_text}</p>
+
+      {optionEntries.length > 0 && (
+        <div className="options-grid">
+          {optionEntries.map(([label, optText]) => (
+            <div key={label}>
+              <strong>({label})</strong> {optText}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {question.missing_options?.length > 0 && (
+        <p className="muted-note" style={{ marginTop: "0.45rem", marginBottom: 0 }}>
+          OCR note: missing option label(s) {question.missing_options.join(", ")} on source scan
+        </p>
+      )}
+
+      {matched_window && (
+        <div className="span-box">
+          <strong>Matched textbook span:</strong> {matched_window}
+        </div>
+      )}
+    </article>
+  );
+}
+
+export default function App() {
+  const [tab, setTab] = useState("map");
+  const [health, setHealth] = useState(null);
+  const [healthError, setHealthError] = useState("");
+  const [subjects, setSubjects] = useState([]);
+
+  // Mapping workspace state
+  const [inputMode, setInputMode] = useState("upload");
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [startPage, setStartPage] = useState("");
+  const [endPage, setEndPage] = useState("");
+  const [textTitle, setTextTitle] = useState("");
+  const [textBody, setTextBody] = useState("");
+  const [subjectFilter, setSubjectFilter] = useState("");
+  const [topK, setTopK] = useState(5);
+  const [minScore, setMinScore] = useState(0.40);
+  const [mappingBusy, setMappingBusy] = useState(false);
+  const [mappingError, setMappingError] = useState("");
+  const [mappedDoc, setMappedDoc] = useState(null);
+  const [activeChunkIdx, setActiveChunkIdx] = useState(0);
+  const [hoveredMatchIdx, setHoveredMatchIdx] = useState(0);
+
+  // Saved sessions state
+  const [documents, setDocuments] = useState([]);
+  const [docsBusy, setDocsBusy] = useState(false);
+
+  // Question bank browser state
+  const [bankSubject, setBankSubject] = useState("");
+  const [bankSearch, setBankSearch] = useState("");
+  const [bankData, setBankData] = useState({ total: 0, items: [] });
+  const [bankBusy, setBankBusy] = useState(false);
+
+  useEffect(() => {
+    fetchHealth()
+      .then((data) => {
+        setHealth(data);
+        setHealthError("");
+      })
+      .catch((err) => setHealthError(err.message));
+
+    fetchSubjects()
+      .then((rows) => setSubjects(rows))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (tab === "history") {
+      setDocsBusy(true);
+      fetchDocuments()
+        .then((rows) => setDocuments(rows))
+        .catch(() => {})
+        .finally(() => setDocsBusy(false));
+    } else if (tab === "bank") {
+      loadQuestionBank(bankSubject, bankSearch);
+    }
+  }, [tab]);
+
+  async function loadQuestionBank(subj, search) {
+    setBankBusy(true);
+    try {
+      const data = await fetchQuestions({ subject: subj, search, limit: 25, offset: 0 });
+      setBankData(data);
+    } catch {
+      // handled gracefully via empty state
+    } finally {
+      setBankBusy(false);
+    }
+  }
+
+  async function handleRunMapping(e) {
+    e.preventDefault();
+    setMappingError("");
+    setMappingBusy(true);
+    try {
+      let result;
+      if (inputMode === "upload") {
+        if (!selectedFile) {
+          throw new Error("Please select a textbook PDF or scanned page image first.");
+        }
+        result = await mapUpload({
+          file: selectedFile,
+          topK,
+          subject: subjectFilter,
+          minScore,
+          startPage,
+          endPage,
+        });
+      } else {
+        if (textBody.trim().length < 5) {
+          throw new Error("Please enter at least a sentence of textbook text.");
+        }
+        result = await mapText({
+          title: textTitle,
+          text: textBody,
+          topK,
+          subject: subjectFilter,
+          minScore,
+        });
+      }
+      setMappedDoc(result);
+      setActiveChunkIdx(0);
+      setHoveredMatchIdx(0);
+    } catch (err) {
+      setMappingError(err.message);
+    } finally {
+      setMappingBusy(false);
+    }
+  }
+
+  async function handleOpenSavedDocument(docId) {
+    setMappingError("");
+    setMappingBusy(true);
+    setTab("map");
+    try {
+      const detail = await fetchDocumentDetail(docId);
+      setMappedDoc(detail);
+      setActiveChunkIdx(0);
+      setHoveredMatchIdx(0);
+    } catch (err) {
+      setMappingError(err.message);
+    } finally {
+      setMappingBusy(false);
+    }
+  }
+
+  const activeChunk = mappedDoc?.chunks?.[activeChunkIdx] || null;
+  const activeMatch = activeChunk?.matches?.[hoveredMatchIdx] || activeChunk?.matches?.[0] || null;
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <h1>EduAlign</h1>
+          <span>Historical Exam Content Mapping</span>
+        </div>
+
+        <nav className="nav-tabs">
+          <button
+            className={`tab-btn ${tab === "map" ? "active" : ""}`}
+            onClick={() => setTab("map")}
+          >
+            Map Textbook
+          </button>
+          <button
+            className={`tab-btn ${tab === "history" ? "active" : ""}`}
+            onClick={() => setTab("history")}
+          >
+            Saved Sessions
+          </button>
+          <button
+            className={`tab-btn ${tab === "bank" ? "active" : ""}`}
+            onClick={() => setTab("bank")}
+          >
+            Question Bank
+          </button>
+        </nav>
+
+        <div className={`status-pill ${health ? "online" : healthError ? "offline" : ""}`}>
+          {health
+            ? `API Online · ${health.qdrant_vectors} Questions · ${health.model}`
+            : healthError
+              ? "API Offline — start uvicorn on :8000"
+              : "Checking API..."}
+        </div>
+      </header>
+
+      <main className="main-content">
+        {tab === "map" && (
+          <>
+            <form className="card" onSubmit={handleRunMapping}>
+              <div className="mode-row">
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={inputMode === "upload" ? "active" : ""}
+                    onClick={() => setInputMode("upload")}
+                  >
+                    Upload PDF / Image
+                  </button>
+                  <button
+                    type="button"
+                    className={inputMode === "text" ? "active" : ""}
+                    onClick={() => setInputMode("text")}
+                  >
+                    Paste Textbook Text
+                  </button>
+                </div>
+
+                {inputMode === "text" && (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => {
+                      setTextTitle(SAMPLE_PASSAGE.title);
+                      setTextBody(SAMPLE_PASSAGE.text);
+                    }}
+                  >
+                    Load Salt March Sample
+                  </button>
+                )}
+              </div>
+
+              {inputMode === "upload" ? (
+                <div className="dropzone">
+                  <div style={{ fontWeight: 600 }}>
+                    Choose a textbook PDF or scanned page image (.pdf, .png, .jpg)
+                  </div>
+                  <div className="muted-note">
+                    Tip: For large textbook PDFs on CPU, optionally specify a small page range below.
+                  </div>
+                  <input
+                    type="file"
+                    accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff"
+                    onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+                  />
+                </div>
+              ) : (
+                <div style={{ display: "grid", gap: "0.75rem", marginBottom: "0.9rem" }}>
+                  <div className="field">
+                    <label>Section / Topic Title</label>
+                    <input
+                      type="text"
+                      placeholder="e.g., 3.1 The Salt March"
+                      value={textTitle}
+                      onChange={(e) => setTextTitle(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Textbook Paragraph or Notes</label>
+                    <textarea
+                      placeholder="Paste textbook text or study notes here..."
+                      value={textBody}
+                      onChange={(e) => setTextBody(e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="controls-grid">
+                <div className="field">
+                  <label>Subject Filter</label>
+                  <select
+                    value={subjectFilter}
+                    onChange={(e) => setSubjectFilter(e.target.value)}
+                  >
+                    <option value="">All Subjects</option>
+                    {subjects.map((s) => (
+                      <option key={s.subject} value={s.subject}>
+                        {s.subject} ({s.count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>Top Matches per Chunk</label>
+                  <select value={topK} onChange={(e) => setTopK(Number(e.target.value))}>
+                    <option value={3}>Top 3</option>
+                    <option value={5}>Top 5</option>
+                    <option value={10}>Top 10</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>Min Relevance Cutoff</label>
+                  <select value={minScore} onChange={(e) => setMinScore(Number(e.target.value))}>
+                    <option value={0}>0.00 (Show All)</option>
+                    <option value={0.35}>0.35 (Broad)</option>
+                    <option value={0.40}>0.40 (Balanced)</option>
+                    <option value={0.50}>0.50 (Strict)</option>
+                  </select>
+                </div>
+
+                {inputMode === "upload" && (
+                  <>
+                    <div className="field">
+                      <label>Start Page (optional)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="All"
+                        value={startPage}
+                        onChange={(e) => setStartPage(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>End Page (optional)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="All"
+                        value={endPage}
+                        onChange={(e) => setEndPage(e.target.value)}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="action-bar">
+                <button className="primary-btn" type="submit" disabled={mappingBusy}>
+                  {mappingBusy ? "Mapping Content..." : "Find Matching Exam Questions"}
+                </button>
+                {mappedDoc && (
+                  <span className="muted-note">
+                    Showing <strong>{mappedDoc.filename}</strong> ({mappedDoc.num_chunks} chunk
+                    {mappedDoc.num_chunks === 1 ? "" : "s"}, {mappedDoc.total_pages} page
+                    {mappedDoc.total_pages === 1 ? "" : "s"})
+                  </span>
+                )}
+              </div>
+
+              {mappingError && <div className="error-banner">{mappingError}</div>}
+            </form>
+
+            {mappedDoc && (
+              <section className="workspace-split">
+                <div>
+                  <div className="pane-header">
+                    <h2>Textbook Chunks ({mappedDoc.chunks.length})</h2>
+                    <span className="muted-note">Click chunk to inspect matches</span>
+                  </div>
+                  <div className="chunk-list">
+                    {mappedDoc.chunks.map((chunk, idx) => {
+                      const isSel = idx === activeChunkIdx;
+                      return (
+                        <div
+                          key={chunk.chunk_id}
+                          className={`chunk-card ${isSel ? "selected" : ""}`}
+                          onClick={() => {
+                            setActiveChunkIdx(idx);
+                            setHoveredMatchIdx(0);
+                          }}
+                        >
+                          <div className="chunk-meta">
+                            <span className="badge accent">{chunk.section || "Section"}</span>
+                            <span className="badge">
+                              p.{chunk.page_start}
+                              {chunk.page_end !== chunk.page_start ? `–${chunk.page_end}` : ""}
+                            </span>
+                            <span className="badge">{chunk.word_count}w</span>
+                            <span
+                              className={`badge ${chunk.matches?.length > 0 ? "high" : ""}`}
+                            >
+                              {chunk.matches?.length || 0} match
+                              {chunk.matches?.length === 1 ? "" : "es"}
+                            </span>
+                          </div>
+                          <HighlightedChunkText
+                            text={chunk.text}
+                            matchedWindow={isSel ? activeMatch?.matched_window : null}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="pane-header">
+                    <h2>
+                      Matched Past Questions (
+                      {activeChunk ? activeChunk.matches.length : 0})
+                    </h2>
+                    <span className="muted-note">
+                      Hover or click a question to highlight its textbook span
+                    </span>
+                  </div>
+                  <div className="matches-stack">
+                    {activeChunk?.matches?.length > 0 ? (
+                      activeChunk.matches.map((match, mIdx) => (
+                        <QuestionMatchCard
+                          key={`${activeChunk.chunk_id}-${match.question.question_number}`}
+                          match={match}
+                          rank={mIdx + 1}
+                          isActive={mIdx === hoveredMatchIdx}
+                          onHover={() => setHoveredMatchIdx(mIdx)}
+                        />
+                      ))
+                    ) : (
+                      <div className="card">
+                        <p className="muted-note" style={{ margin: 0 }}>
+                          No closely related past exam questions met the minimum relevance
+                          threshold ({minScore.toFixed(2)}) for this section. Lower{" "}
+                          <strong>Min Relevance Cutoff</strong> above to view weaker overlaps.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+            )}
+          </>
+        )}
+
+        {tab === "history" && (
+          <section className="card">
+            <div className="pane-header">
+              <h2>Saved Mapping Sessions</h2>
+              <button
+                className="ghost-btn"
+                onClick={() => {
+                  setDocsBusy(true);
+                  fetchDocuments()
+                    .then(setDocuments)
+                    .finally(() => setDocsBusy(false));
+                }}
+              >
+                Refresh
+              </button>
+            </div>
+            {docsBusy ? (
+              <p className="muted-note">Loading saved sessions...</p>
+            ) : documents.length === 0 ? (
+              <p className="muted-note">
+                No uploaded textbooks or mapped passages saved yet. Run a mapping first!
+              </p>
+            ) : (
+              <table className="list-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Document</th>
+                    <th>Type</th>
+                    <th>Pages</th>
+                    <th>Chunks</th>
+                    <th>Created (UTC)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {documents.map((d) => (
+                    <tr
+                      key={d.document_id}
+                      className="row-click"
+                      onClick={() => handleOpenSavedDocument(d.document_id)}
+                    >
+                      <td>#{d.document_id}</td>
+                      <td>
+                        <strong>{d.filename}</strong>
+                      </td>
+                      <td>{d.file_type}</td>
+                      <td>{d.total_pages}</td>
+                      <td>{d.num_chunks}</td>
+                      <td>{d.created_at.slice(0, 19).replace("T", " ")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </section>
+        )}
+
+        {tab === "bank" && (
+          <section className="card">
+            <div className="pane-header">
+              <h2>Indexed Exam Question Bank ({bankData.total})</h2>
+              <span className="muted-note">Historical TNPSC 2025 questions in SQL + Qdrant</span>
+            </div>
+
+            <div className="controls-grid" style={{ marginBottom: "1rem" }}>
+              <div className="field">
+                <label>Subject</label>
+                <select
+                  value={bankSubject}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setBankSubject(val);
+                    loadQuestionBank(val, bankSearch);
+                  }}
+                >
+                  <option value="">All Subjects</option>
+                  {subjects.map((s) => (
+                    <option key={s.subject} value={s.subject}>
+                      {s.subject} ({s.count})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Search Question Text</label>
+                <input
+                  type="text"
+                  placeholder="e.g., Gandhi, Nehru, Civil disobedience..."
+                  value={bankSearch}
+                  onChange={(e) => setBankSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") loadQuestionBank(bankSubject, bankSearch);
+                  }}
+                />
+              </div>
+              <div className="field" style={{ alignSelf: "end" }}>
+                <button
+                  className="primary-btn"
+                  type="button"
+                  onClick={() => loadQuestionBank(bankSubject, bankSearch)}
+                >
+                  {bankBusy ? "Searching..." : "Filter Questions"}
+                </button>
+              </div>
+            </div>
+
+            <div className="matches-stack">
+              {bankData.items.map((q) => (
+                <article key={q.id} className="match-card">
+                  <div className="match-head">
+                    <div className="match-badges">
+                      <span className="badge accent">Q{q.question_number}</span>
+                      <span className="badge">
+                        {q.exam_name} ({q.exam_year})
+                      </span>
+                      <span className="badge">{q.subject}</span>
+                      <span className="badge">PDF p.{q.page_number}</span>
+                    </div>
+                  </div>
+                  <p className="question-stem">{q.question_text}</p>
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}

@@ -65,17 +65,32 @@ def reciprocal_rank_fusion(
     return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
 
 
+def calibrated_dense(score: float, low: float = 0.38, high: float = 0.65) -> float:
+    """Map raw BGE-M3 cosine similarity onto a fixed [0.0, 1.0] relevance scale."""
+    return min(1.0, max(0.0, (score - low) / (high - low)))
+
+
+def calibrated_bm25(score: float, half_sat: float = 15.0) -> float:
+    """Map unbounded BM25 lexical scores cleanly onto [0.0, 1.0)."""
+    return (score / (score + half_sat)) if score > 0.0 else 0.0
+
+
 def convex_score_fusion(
     dense_scores: dict[int, float],
     bm25_scores: dict[int, float],
     dense_weight: float = 0.7,
+    calibrate: bool = False,
 ) -> list[tuple[int, float]]:
-    """Combine min-max normalized dense and BM25 scores linearly."""
+    """Combine dense and BM25 scores linearly using fixed calibration or min-max."""
     if not 0.0 <= dense_weight <= 1.0:
         raise ValueError("dense_weight must be between 0.0 and 1.0")
 
-    d_norm = min_max_normalize(dense_scores)
-    b_norm = min_max_normalize(bm25_scores, floor_zero=True)
+    if calibrate:
+        d_norm = {doc_id: calibrated_dense(val) for doc_id, val in dense_scores.items()}
+        b_norm = {doc_id: calibrated_bm25(val) for doc_id, val in bm25_scores.items()}
+    else:
+        d_norm = min_max_normalize(dense_scores)
+        b_norm = min_max_normalize(bm25_scores, floor_zero=True)
     bm25_weight = 1.0 - dense_weight
 
     all_ids = set(d_norm) | set(b_norm)
@@ -148,6 +163,7 @@ class HybridRetriever:
         use_maxsim: bool = True,
         dense_weight: float = 0.7,
         rrf_k: int = 60,
+        min_score: float = 0.0,
         subject: str | None = None,
     ) -> list[dict]:
         """Run BM25 + Qdrant Dense retrieval and return top_k fused results."""
@@ -200,13 +216,23 @@ class HybridRetriever:
             )
 
         results: list[dict] = []
-        for idx, fused_score in fused[:top_k]:
+        dense_map = dict(dense_hits)
+        bm25_map = dict(bm25_hits)
+        for idx, fused_score in fused:
+            raw_d = dense_map.get(idx, 0.0)
+            raw_b = bm25_map.get(idx, 0.0)
+            confidence = dense_weight * calibrated_dense(raw_d) + (
+                1.0 - dense_weight
+            ) * calibrated_bm25(raw_b)
+            if confidence < min_score:
+                continue
             bm25_rank, bm25_score = bm25_rank_map.get(idx, (None, None))
             dense_rank, dense_score = dense_rank_map.get(idx, (None, None))
             results.append(
                 {
                     "doc_idx": idx,
                     "score": fused_score,
+                    "confidence": confidence,
                     "rrf_score": fused_score if fusion == "rrf" else None,
                     "fusion": fusion,
                     "bm25_rank": bm25_rank,
@@ -217,6 +243,8 @@ class HybridRetriever:
                     "question": self.questions[idx],
                 }
             )
+            if len(results) >= top_k:
+                break
         return results
 
 
@@ -224,8 +252,15 @@ if __name__ == "__main__":
     # Offline unit checks
     rrf_test = reciprocal_rank_fusion([[10, 20, 30], [20, 40, 10]], k=60)
     assert rrf_test[0][0] == 20 and rrf_test[1][0] == 10
-    convex_test = convex_score_fusion({1: 0.9, 2: 0.5}, {1: 0.0, 2: 10.0}, dense_weight=0.7)
+    convex_test = convex_score_fusion(
+        {1: 0.9, 2: 0.5},
+        {1: 0.0, 2: 10.0},
+        dense_weight=0.7,
+        calibrate=False,
+    )
     assert convex_test[0][0] == 1 and abs(convex_test[0][1] - 0.7) < 1e-6
+    cal_noise = convex_score_fusion({1: 0.42}, {1: 3.0}, dense_weight=0.7, calibrate=True)
+    assert cal_noise[0][1] < 0.25
 
     project_root = Path(__file__).resolve().parent.parent.parent
     questions = json.loads(

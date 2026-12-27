@@ -219,6 +219,17 @@ if __name__ == "__main__":
                     use_maxsim=True,
                 )
             ],
+            "MaxSim + Gate(0.4)": lambda c: [
+                r["question"]["question_number"]
+                for r in hybrid.search(
+                    c["query"],
+                    window_vectors=win_vecs[c["id"]],
+                    top_k=5,
+                    fusion="convex",
+                    use_maxsim=True,
+                    min_score=0.40,
+                )
+            ],
         }
 
         if reranker_model is not None:
