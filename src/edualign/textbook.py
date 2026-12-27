@@ -110,7 +110,11 @@ def _ocr_fallback_lines(img, ocr_engine) -> list[str]:
     return [clean_block_text(line) for line in group_into_lines(triples) if line.strip()]
 
 
-def extract_document_pages(input_path: Path) -> list[dict]:
+def extract_document_pages(
+    input_path: Path,
+    start_page: int | None = None,
+    end_page: int | None = None,
+) -> list[dict]:
     """Extract cleaned pages from any digital/scanned PDF or image file."""
     input_path = Path(input_path)
     if not input_path.exists():
@@ -142,6 +146,10 @@ def extract_document_pages(input_path: Path) -> list[dict]:
         repeated_edge_texts = _find_repeated_edge_texts(doc)
 
         for page_idx, page in enumerate(doc):
+            page_num = page_idx + 1
+            if end_page is not None and page_num > end_page:
+                break
+
             w, h = page.rect.width, page.rect.height
             raw_blocks = []
 
@@ -154,6 +162,14 @@ def extract_document_pages(input_path: Path) -> list[dict]:
                 ):
                     continue
                 raw_blocks.append((x0, y0, x1, y1, cleaned))
+
+            if start_page is not None and page_num < start_page:
+                if raw_blocks:
+                    main_texts, _ = _order_page_blocks(raw_blocks, w)
+                    for text in main_texts:
+                        if SECTION_HEADING_RE.match(text):
+                            current_section = text
+                continue
 
             if raw_blocks:
                 mode = "digital"

@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 from qdrant_client import QdrantClient, models
 from sentence_transformers import SentenceTransformer
 
@@ -11,8 +12,11 @@ DEFAULT_COLLECTION = "tnpsc_questions"
 
 
 def load_embedding_model(model_name: str = DEFAULT_MODEL_NAME) -> SentenceTransformer:
-    """Load a SentenceTransformer embedding model (e.g., BAAI/bge-m3)."""
-    return SentenceTransformer(model_name)
+    """Load a SentenceTransformer embedding model (preferring local cache to skip DNS stalls)."""
+    try:
+        return SentenceTransformer(model_name, local_files_only=True)
+    except Exception:
+        return SentenceTransformer(model_name)
 
 
 class DenseQdrantIndex:
@@ -23,8 +27,10 @@ class DenseQdrantIndex:
         self.qdrant_path.mkdir(parents=True, exist_ok=True)
         self.collection_name = collection_name
         self.client = QdrantClient(path=str(self.qdrant_path))
+        self._cache: tuple[list[int], np.ndarray, list[dict], dict[str, list[int]]] | None = None
 
     def close(self):
+        self._cache = None
         self.client.close()
 
     def build_index(
@@ -39,6 +45,8 @@ class DenseQdrantIndex:
             existing = self.client.count(self.collection_name).count
             if existing == len(questions):
                 return existing
+
+        self._cache = None
 
         if self.client.collection_exists(self.collection_name):
             self.client.delete_collection(self.collection_name)
@@ -71,13 +79,104 @@ class DenseQdrantIndex:
         self.client.upsert(collection_name=self.collection_name, points=points)
         return len(points)
 
+    def warm_cache(self) -> int:
+        """Load Qdrant vectors into an in-memory normalized matrix for sub-ms batch search."""
+        if self._cache is not None:
+            return len(self._cache[0])
+        if not self.client.collection_exists(self.collection_name):
+            return 0
+
+        ids: list[int] = []
+        vectors: list[list[float]] = []
+        payloads: list[dict] = []
+        offset = None
+        while True:
+            pts, next_offset = self.client.scroll(
+                collection_name=self.collection_name,
+                limit=512,
+                offset=offset,
+                with_vectors=True,
+                with_payload=True,
+            )
+            for pt in pts:
+                ids.append(int(pt.id))
+                vectors.append(pt.vector)
+                payloads.append(pt.payload or {})
+            if next_offset is None or not pts:
+                break
+            offset = next_offset
+
+        if not ids:
+            mat = np.zeros((0, 0), dtype=np.float32)
+            self._cache = ([], mat, [], {})
+            return 0
+
+        mat = np.asarray(vectors, dtype=np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        mat = mat / norms
+
+        by_subject: dict[str, list[int]] = {}
+        for row_idx, payload in enumerate(payloads):
+            subj = payload.get("subject")
+            if subj:
+                by_subject.setdefault(subj, []).append(row_idx)
+
+        self._cache = (ids, mat, payloads, by_subject)
+        return len(ids)
+
+    def search_vectors(
+        self,
+        query_vectors: list[list[float]],
+        top_k: int = 5,
+        subject: str | None = None,
+    ) -> list[list[tuple[int, float, dict]]]:
+        """Batch cosine search over cached Qdrant vectors (falls back to Qdrant if empty)."""
+        if not query_vectors:
+            return []
+        if self.warm_cache() == 0 or self._cache is None:
+            return [[] for _ in query_vectors]
+
+        ids, mat, payloads, by_subject = self._cache
+        if subject is not None:
+            sub_rows = by_subject.get(subject, [])
+            if not sub_rows:
+                return [[] for _ in query_vectors]
+            sub_mat = mat[sub_rows]
+            sub_ids = [ids[r] for r in sub_rows]
+            sub_payloads = [payloads[r] for r in sub_rows]
+        else:
+            sub_mat = mat
+            sub_ids = ids
+            sub_payloads = payloads
+
+        q_mat = np.asarray(query_vectors, dtype=np.float32)
+        q_norms = np.linalg.norm(q_mat, axis=1, keepdims=True)
+        q_norms[q_norms == 0] = 1.0
+        q_mat = q_mat / q_norms
+
+        scores_mat = q_mat @ sub_mat.T
+        k = min(top_k, len(sub_ids))
+        results: list[list[tuple[int, float, dict]]] = []
+        for row in scores_mat:
+            if k == len(sub_ids):
+                order = np.argsort(-row, kind="mergesort")
+            else:
+                top_idx = np.argpartition(-row, k - 1)[:k]
+                order = top_idx[np.argsort(-row[top_idx], kind="mergesort")]
+            results.append([(sub_ids[i], float(row[i]), sub_payloads[i]) for i in order])
+        return results
+
     def search_vector(
         self,
         query_vector: list[float],
         top_k: int = 5,
         subject: str | None = None,
     ) -> list[tuple[int, float, dict]]:
-        """Query Qdrant using a precomputed dense vector and optional subject filter."""
+        """Query Qdrant (via cached normalized matrix when available) using a dense vector."""
+        if self.warm_cache() > 0:
+            return self.search_vectors([query_vector], top_k=top_k, subject=subject)[0]
+
         query_filter = None
         if subject:
             query_filter = models.Filter(

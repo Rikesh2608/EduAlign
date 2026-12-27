@@ -29,7 +29,10 @@ from src.edualign.dense import (
 )
 from src.edualign.hybrid import HybridRetriever
 from src.edualign.textbook import IMAGE_EXTS, extract_document_pages
-from src.edualign.verifier import resolve_gemini_api_key, verify_chunk_matches_with_gemini
+from src.edualign.verifier import (
+    resolve_gemini_api_key,
+    verify_chunks_batch_with_gemini,
+)
 
 ALLOWED_UPLOAD_EXTS = {".pdf"} | IMAGE_EXTS
 
@@ -74,6 +77,7 @@ def create_production_container(project_root: Path | None = None) -> AppContaine
     model = load_embedding_model(DEFAULT_MODEL_NAME)
     dense_idx = DenseQdrantIndex(root / "data" / "qdrant", DEFAULT_COLLECTION)
     dense_idx.build_index(questions, model, rebuild=False)
+    dense_idx.warm_cache()
     retriever = HybridRetriever(questions, dense_idx)
 
     return AppContainer(
@@ -132,34 +136,51 @@ def _serialize_match(match: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _map_single_chunk(
-    chunk: dict[str, Any],
+FAST_STAGE1_BATCH_SIZE = 8
+
+
+def _stage1_batch_search(
+    chunks: list[dict[str, Any]],
     container: AppContainer,
     top_k: int,
     subject: str | None,
     min_score: float,
-    ai_verify: bool = False,
-    include_partial: bool = True,
-    gemini_api_key: str | None = None,
-) -> dict[str, Any]:
-    hits = container.retriever.search(
-        chunk["search_text"],
-        model=container.model,
-        top_k=top_k,
-        fusion="convex",
-        use_maxsim=True,
-        min_score=min_score,
-        subject=subject,
-    )
-    ai_warning = None
-    if ai_verify and hits:
-        hits, ai_warning = verify_chunk_matches_with_gemini(
-            section=chunk["section"],
-            chunk_text=chunk["text"],
-            matches=hits,
-            api_key=gemini_api_key,
-            include_partial=include_partial,
+) -> list[list[dict[str, Any]]]:
+    queries = [ch["search_text"] for ch in chunks]
+    batch_fn = getattr(container.retriever, "search_batch", None)
+    if callable(batch_fn):
+        return batch_fn(
+            queries,
+            model=container.model,
+            batch_size=FAST_STAGE1_BATCH_SIZE,
+            top_k=top_k,
+            fusion="convex",
+            min_score=min_score,
+            subject=subject,
+            dense_low=0.34,
+            dense_high=0.60,
         )
+    return [
+        container.retriever.search(
+            q,
+            model=container.model,
+            top_k=top_k,
+            fusion="convex",
+            use_maxsim=False,
+            min_score=min_score,
+            subject=subject,
+            dense_low=0.34,
+            dense_high=0.60,
+        )
+        for q in queries
+    ]
+
+
+def _build_mapped_chunk(
+    chunk: dict[str, Any],
+    hits: list[dict[str, Any]],
+    ai_warning: str | None = None,
+) -> dict[str, Any]:
     return {
         "chunk_id": chunk["chunk_id"],
         "section": chunk["section"],
@@ -183,19 +204,37 @@ def _map_chunks(
     include_partial: bool = True,
     gemini_api_key: str | None = None,
 ) -> list[dict[str, Any]]:
-    return [
-        _map_single_chunk(
-            ch,
-            container,
-            top_k,
-            subject,
-            min_score,
-            ai_verify=ai_verify,
-            include_partial=include_partial,
-            gemini_api_key=gemini_api_key,
-        )
-        for ch in chunks
-    ]
+    if not chunks:
+        return []
+
+    hits_per_chunk = _stage1_batch_search(chunks, container, top_k, subject, min_score)
+    verified_map: dict[str, tuple[list[dict[str, Any]], str | None]] = {}
+    if ai_verify:
+        candidates = [
+            {
+                "chunk_id": ch["chunk_id"],
+                "section": ch["section"],
+                "text": ch["text"],
+                "matches": hits,
+            }
+            for ch, hits in zip(chunks, hits_per_chunk)
+            if hits
+        ]
+        if candidates:
+            verified_map = verify_chunks_batch_with_gemini(
+                candidates,
+                api_key=gemini_api_key,
+                include_partial=include_partial,
+            )
+
+    mapped = []
+    for ch, hits in zip(chunks, hits_per_chunk):
+        if ai_verify and ch["chunk_id"] in verified_map:
+            kept, warn = verified_map[ch["chunk_id"]]
+            mapped.append(_build_mapped_chunk(ch, kept, warn))
+        else:
+            mapped.append(_build_mapped_chunk(ch, hits, None))
+    return mapped
 
 
 def _prepare_text_chunks(payload: MapTextRequest) -> list[dict[str, Any]]:
@@ -240,13 +279,15 @@ def _extract_upload_chunks(
             tmp.write(raw_bytes)
             tmp_path = Path(tmp.name)
 
-        pages = extract_document_pages(tmp_path)
-        if start_page is not None or end_page is not None:
+        pages = extract_document_pages(
+            tmp_path,
+            start_page=start_page,
+            end_page=end_page,
+        )
+        if not pages:
             lo = start_page or 1
-            hi = end_page or len(pages)
-            pages = [p for p in pages if lo <= p["pdf_page"] <= hi]
-            if not pages:
-                raise HTTPException(status_code=400, detail=f"No pages found in range {lo}..{hi}")
+            hi = end_page or lo
+            raise HTTPException(status_code=400, detail=f"No pages found in range {lo}..{hi}")
 
         chunks = chunk_document_pages(pages, book_name=Path(filename).stem)
         if not chunks:
@@ -289,31 +330,63 @@ def _iter_chunk_progress_events(
             "percent": base_percent,
         }
     )
-    mapped = []
-    for idx, ch in enumerate(chunks, start=1):
-        mapped.append(
-            _map_single_chunk(
-                ch,
-                container,
-                top_k,
-                subject,
-                min_score,
-                ai_verify=ai_verify,
-                include_partial=include_partial,
-                gemini_api_key=gemini_api_key,
-            )
-        )
-        pct = base_percent + int(((100 - base_percent) * idx) / max(1, total))
+
+    stage1_end_percent = 82 if ai_verify else 99
+    all_hits: list[list[dict[str, Any]]] = []
+    for start in range(0, total, FAST_STAGE1_BATCH_SIZE):
+        batch = chunks[start : start + FAST_STAGE1_BATCH_SIZE]
+        batch_hits = _stage1_batch_search(batch, container, top_k, subject, min_score)
+        all_hits.extend(batch_hits)
+        done = start + len(batch)
+        pct = base_percent + int(((stage1_end_percent - base_percent) * done) / max(1, total))
         yield _ndjson_line(
             {
                 "type": "progress",
                 "stage": "matching",
-                "message": f"{action_label} chunk {idx} of {total}: {ch.get('section') or ch['chunk_id']}",
-                "completed": idx,
+                "message": f"Matched chunks {start + 1}-{done} of {total}...",
+                "completed": done,
                 "total": total,
-                "percent": min(99 if idx < total else 100, pct),
+                "percent": min(stage1_end_percent, pct),
             }
         )
+
+    verified_map: dict[str, tuple[list[dict[str, Any]], str | None]] = {}
+    if ai_verify:
+        candidates = [
+            {
+                "chunk_id": ch["chunk_id"],
+                "section": ch["section"],
+                "text": ch["text"],
+                "matches": hits,
+            }
+            for ch, hits in zip(chunks, all_hits)
+            if hits
+        ]
+        if candidates:
+            yield _ndjson_line(
+                {
+                    "type": "progress",
+                    "stage": "verifying",
+                    "message": f"Verifying {len(candidates)} candidate chunk{'s' if len(candidates) != 1 else ''} with Gemini...",
+                    "completed": total,
+                    "total": total,
+                    "percent": 90,
+                }
+            )
+            verified_map = verify_chunks_batch_with_gemini(
+                candidates,
+                api_key=gemini_api_key,
+                include_partial=include_partial,
+            )
+
+    mapped = []
+    for ch, hits in zip(chunks, all_hits):
+        if ai_verify and ch["chunk_id"] in verified_map:
+            kept, warn = verified_map[ch["chunk_id"]]
+            mapped.append(_build_mapped_chunk(ch, kept, warn))
+        else:
+            mapped.append(_build_mapped_chunk(ch, hits, None))
+
     yield _ndjson_line(
         {
             "type": "result",

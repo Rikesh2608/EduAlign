@@ -252,9 +252,15 @@ class TestEduAlignAPI(unittest.TestCase):
         ]
 
         # 1. Missing API key falls back gracefully without dropping Stage-1 matches
-        kept_no_key, warn = verify_chunk_matches_with_gemini(
-            "1.3 Why Non-cooperation?", "Non-cooperation text", sample_matches, api_key=""
-        )
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch(
+            "src.edualign.verifier.load_dotenv"
+        ):
+            kept_no_key, warn = verify_chunk_matches_with_gemini(
+                "1.3 Why Non-cooperation?", "Non-cooperation text", sample_matches, api_key=""
+            )
         self.assertEqual(len(kept_no_key), 3)
         self.assertIsNotNone(warn)
 
@@ -304,6 +310,82 @@ class TestEduAlignAPI(unittest.TestCase):
             http_post=lambda *a, **kw: _FakeResp(),
         )
         self.assertEqual([m["question"]["question_number"] for m in kept_core_only], [182])
+
+    def test_gemini_batch_verifier_and_retry(self):
+        from src.edualign.verifier import verify_chunks_batch_with_gemini
+
+        chunk_items = [
+            {
+                "chunk_id": "c1",
+                "section": "1.3 Non-Cooperation",
+                "text": "Non-cooperation text",
+                "matches": [
+                    {"score": 0.60, "question": {"question_number": 182, "subject": "GS", "question_text": "Non-Cooperation League", "options": {"A": "Justice Party"}}},
+                    {"score": 0.55, "question": {"question_number": 132, "subject": "GS", "question_text": "Civil disobedience", "options": {"A": "..."}}},
+                ],
+            },
+            {
+                "chunk_id": "c2",
+                "section": "2.1 Salt March",
+                "text": "Dandi Salt March text",
+                "matches": [
+                    {"score": 0.70, "question": {"question_number": 108, "subject": "GS", "question_text": "Gandhi Irwin", "options": {"A": "..."}}},
+                ],
+            },
+        ]
+
+        attempts = {"count": 0}
+
+        class _RetryThenOkResp:
+            def __init__(self, code: int):
+                self.status_code = code
+
+            def json(self):
+                if self.status_code != 200:
+                    return {"error": {"message": "High demand"}}
+                return {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            [
+                                                {
+                                                    "chunk_id": "c1",
+                                                    "judgments": [
+                                                        {"question_number": 182, "verdict": "core_match", "reason": "Direct match."},
+                                                        {"question_number": 132, "verdict": "irrelevant", "reason": "Passing mention."},
+                                                    ],
+                                                },
+                                                {
+                                                    "chunk_id": "c2",
+                                                    "judgments": [
+                                                        {"question_number": 108, "verdict": "partial_match", "reason": "Covers Salt March context."},
+                                                    ],
+                                                },
+                                            ]
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+
+        def _mock_post(*args, **kwargs):
+            attempts["count"] += 1
+            return _RetryThenOkResp(503 if attempts["count"] == 1 else 200)
+
+        out = verify_chunks_batch_with_gemini(
+            chunk_items,
+            api_key="dummy-key",
+            include_partial=True,
+            http_post=_mock_post,
+        )
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual([m["question"]["question_number"] for m in out["c1"][0]], [182])
+        self.assertEqual([m["question"]["question_number"] for m in out["c2"][0]], [108])
 
 
 if __name__ == "__main__":

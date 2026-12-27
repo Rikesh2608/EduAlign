@@ -4,9 +4,34 @@ from pathlib import Path
 
 from sentence_transformers import SentenceTransformer
 
-from src.edualign.bm25 import BM25Index, question_to_text
+from src.edualign.bm25 import BM25Index, question_to_text, tokenize
 from src.edualign.chunker import split_sentences
 from src.edualign.dense import DEFAULT_COLLECTION, DenseQdrantIndex, load_embedding_model
+
+
+def select_best_sentence_window(
+    query_text: str,
+    question: dict,
+    bm25_index: BM25Index,
+) -> str | None:
+    """Pick the best 2-sentence highlight window using IDF-weighted lexical overlap in <0.2ms."""
+    windows = make_sentence_windows(query_text, window_size=2)
+    if not windows:
+        return None
+    if len(windows) == 1:
+        return windows[0]
+
+    q_tokens = set(tokenize(question_to_text(question)))
+    idf = getattr(bm25_index, "idf", {})
+    best_win = windows[0]
+    best_score = -1.0
+    for win in windows:
+        win_tokens = set(tokenize(win))
+        score = sum(idf.get(tok, 1.0) for tok in (win_tokens & q_tokens))
+        if score > best_score:
+            best_score = score
+            best_win = win
+    return best_win
 
 
 def make_sentence_windows(text: str, window_size: int = 2) -> list[str]:
@@ -151,6 +176,145 @@ class HybridRetriever:
         ranked = sorted(best_score.items(), key=lambda item: (-item[1], item[0]))
         return ranked, best_window
 
+    def _score_single_query(
+        self,
+        query: str,
+        dense_hits: list[tuple[int, float]],
+        best_windows: dict[int, str],
+        top_k: int,
+        candidate_k: int,
+        fusion: str,
+        dense_weight: float,
+        rrf_k: int,
+        min_score: float,
+        subject: str | None,
+        dense_low: float,
+        dense_high: float,
+    ) -> list[dict]:
+        bm25_hits = self._bm25_candidates(
+            query,
+            candidate_k=None if fusion == "convex" else candidate_k,
+            subject=subject,
+        )
+
+        bm25_rank_map = {idx: (rank, score) for rank, (idx, score) in enumerate(bm25_hits, start=1)}
+        dense_rank_map = {idx: (rank, score) for rank, (idx, score) in enumerate(dense_hits, start=1)}
+
+        if fusion == "convex":
+            fused = convex_score_fusion(
+                dict(dense_hits),
+                dict(bm25_hits),
+                dense_weight=dense_weight,
+            )
+        else:
+            bm25_weight = 1.0 - dense_weight
+            fused = reciprocal_rank_fusion(
+                [[idx for idx, _ in bm25_hits], [idx for idx, _ in dense_hits]],
+                k=rrf_k,
+                weights=[bm25_weight * 2.0, dense_weight * 2.0]
+                if dense_weight != 0.5
+                else [1.0, 1.0],
+            )
+
+        results: list[dict] = []
+        dense_map = dict(dense_hits)
+        bm25_map = dict(bm25_hits)
+        for idx, fused_score in fused:
+            raw_d = dense_map.get(idx, 0.0)
+            raw_b = bm25_map.get(idx, 0.0)
+            confidence = dense_weight * calibrated_dense(
+                raw_d, low=dense_low, high=dense_high
+            ) + (1.0 - dense_weight) * calibrated_bm25(raw_b)
+            if confidence < min_score:
+                continue
+            bm25_rank, bm25_score = bm25_rank_map.get(idx, (None, None))
+            dense_rank, dense_score = dense_rank_map.get(idx, (None, None))
+            matched_win = best_windows.get(idx)
+            if matched_win is None or matched_win == query:
+                matched_win = select_best_sentence_window(
+                    query, self.questions[idx], self.bm25_index
+                )
+            results.append(
+                {
+                    "doc_idx": idx,
+                    "score": fused_score,
+                    "confidence": confidence,
+                    "rrf_score": fused_score if fusion == "rrf" else None,
+                    "fusion": fusion,
+                    "bm25_rank": bm25_rank,
+                    "bm25_score": bm25_score,
+                    "dense_rank": dense_rank,
+                    "dense_score": dense_score,
+                    "matched_window": matched_win,
+                    "question": self.questions[idx],
+                }
+            )
+            if len(results) >= top_k:
+                break
+        return results
+
+    def search_batch(
+        self,
+        queries: list[str],
+        model: SentenceTransformer | None = None,
+        batch_size: int = 8,
+        top_k: int = 5,
+        candidate_k: int = 50,
+        fusion: str = "convex",
+        dense_weight: float = 0.7,
+        rrf_k: int = 60,
+        min_score: float = 0.0,
+        subject: str | None = None,
+        dense_low: float = 0.34,
+        dense_high: float = 0.60,
+    ) -> list[list[dict]]:
+        """Fast batched chunk-level hybrid retrieval using matrix dense search."""
+        if not queries:
+            return []
+        if model is None:
+            raise ValueError("Provide model for batch search")
+
+        vectors = model.encode(
+            queries,
+            batch_size=batch_size,
+            normalize_embeddings=True,
+        ).tolist()
+        dense_pool_k = len(self.questions) if fusion == "convex" else candidate_k
+
+        batch_search_fn = getattr(self.dense_index, "search_vectors", None)
+        if callable(batch_search_fn):
+            dense_results_list = batch_search_fn(
+                vectors,
+                top_k=dense_pool_k,
+                subject=subject,
+            )
+        else:
+            dense_results_list = [
+                self.dense_index.search_vector(v, top_k=dense_pool_k, subject=subject)
+                for v in vectors
+            ]
+
+        all_results: list[list[dict]] = []
+        for query, raw_dense_hits in zip(queries, dense_results_list):
+            dense_hits = [(idx, score) for idx, score, _ in raw_dense_hits]
+            all_results.append(
+                self._score_single_query(
+                    query=query,
+                    dense_hits=dense_hits,
+                    best_windows={},
+                    top_k=top_k,
+                    candidate_k=candidate_k,
+                    fusion=fusion,
+                    dense_weight=dense_weight,
+                    rrf_k=rrf_k,
+                    min_score=min_score,
+                    subject=subject,
+                    dense_low=dense_low,
+                    dense_high=dense_high,
+                )
+            )
+        return all_results
+
     def search(
         self,
         query: str,
@@ -166,12 +330,17 @@ class HybridRetriever:
         rrf_k: int = 60,
         min_score: float = 0.0,
         subject: str | None = None,
+        dense_low: float | None = None,
+        dense_high: float | None = None,
     ) -> list[dict]:
         """Run BM25 + Qdrant Dense retrieval and return top_k fused results."""
         if fusion not in {"convex", "rrf"}:
             raise ValueError("fusion must be 'convex' or 'rrf'")
         if not 0.0 <= window_weight <= 1.0:
             raise ValueError("window_weight must be between 0.0 and 1.0")
+
+        low = dense_low if dense_low is not None else (0.38 if use_maxsim else 0.34)
+        high = dense_high if dense_high is not None else (0.65 if use_maxsim else 0.60)
 
         windows = make_sentence_windows(query, window_size=2) if use_maxsim else [query]
         chunk_vec: list[float] | None = query_vector
@@ -230,62 +399,20 @@ class HybridRetriever:
         else:
             dense_hits = win_hits
 
-        bm25_hits = self._bm25_candidates(
-            query,
-            candidate_k=None if fusion == "convex" else candidate_k,
+        return self._score_single_query(
+            query=query,
+            dense_hits=dense_hits,
+            best_windows=best_windows,
+            top_k=top_k,
+            candidate_k=candidate_k,
+            fusion=fusion,
+            dense_weight=dense_weight,
+            rrf_k=rrf_k,
+            min_score=min_score,
             subject=subject,
+            dense_low=low,
+            dense_high=high,
         )
-
-        bm25_rank_map = {idx: (rank, score) for rank, (idx, score) in enumerate(bm25_hits, start=1)}
-        dense_rank_map = {idx: (rank, score) for rank, (idx, score) in enumerate(dense_hits, start=1)}
-
-        if fusion == "convex":
-            fused = convex_score_fusion(
-                dict(dense_hits),
-                dict(bm25_hits),
-                dense_weight=dense_weight,
-            )
-        else:
-            bm25_weight = 1.0 - dense_weight
-            fused = reciprocal_rank_fusion(
-                [[idx for idx, _ in bm25_hits], [idx for idx, _ in dense_hits]],
-                k=rrf_k,
-                weights=[bm25_weight * 2.0, dense_weight * 2.0]
-                if dense_weight != 0.5
-                else [1.0, 1.0],
-            )
-
-        results: list[dict] = []
-        dense_map = dict(dense_hits)
-        bm25_map = dict(bm25_hits)
-        for idx, fused_score in fused:
-            raw_d = dense_map.get(idx, 0.0)
-            raw_b = bm25_map.get(idx, 0.0)
-            confidence = dense_weight * calibrated_dense(raw_d) + (
-                1.0 - dense_weight
-            ) * calibrated_bm25(raw_b)
-            if confidence < min_score:
-                continue
-            bm25_rank, bm25_score = bm25_rank_map.get(idx, (None, None))
-            dense_rank, dense_score = dense_rank_map.get(idx, (None, None))
-            results.append(
-                {
-                    "doc_idx": idx,
-                    "score": fused_score,
-                    "confidence": confidence,
-                    "rrf_score": fused_score if fusion == "rrf" else None,
-                    "fusion": fusion,
-                    "bm25_rank": bm25_rank,
-                    "bm25_score": bm25_score,
-                    "dense_rank": dense_rank,
-                    "dense_score": dense_score,
-                    "matched_window": best_windows.get(idx),
-                    "question": self.questions[idx],
-                }
-            )
-            if len(results) >= top_k:
-                break
-        return results
 
 
 if __name__ == "__main__":

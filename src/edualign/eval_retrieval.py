@@ -232,6 +232,19 @@ if __name__ == "__main__":
                     min_score=0.40,
                 )
             ],
+            "ChunkFast+Gate(0.4)": lambda c: [
+                r["question"]["question_number"]
+                for r in hybrid.search(
+                    c["query"],
+                    query_vector=q_vecs[c["id"]],
+                    top_k=5,
+                    fusion="convex",
+                    use_maxsim=False,
+                    min_score=0.40,
+                    dense_low=0.34,
+                    dense_high=0.60,
+                )
+            ],
         }
 
         if reranker_model is not None:
