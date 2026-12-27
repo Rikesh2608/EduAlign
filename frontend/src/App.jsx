@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  fetchExams,
   fetchHealth,
   fetchQuestions,
   fetchSubjects,
@@ -106,6 +107,7 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [healthError, setHealthError] = useState("");
   const [subjects, setSubjects] = useState([]);
+  const [exams, setExams] = useState([]);
 
   // Mapping workspace state
   const [inputMode, setInputMode] = useState("upload");
@@ -124,6 +126,7 @@ export default function App() {
   const [hoveredMatchIdx, setHoveredMatchIdx] = useState(0);
 
   // Question bank browser state
+  const [bankExam, setBankExam] = useState("");
   const [bankSubject, setBankSubject] = useState("");
   const [bankSearch, setBankSearch] = useState("");
   const [bankData, setBankData] = useState({ total: 0, items: [] });
@@ -140,19 +143,42 @@ export default function App() {
     fetchSubjects()
       .then((rows) => setSubjects(rows))
       .catch(() => {});
+
+    fetchExams()
+      .then((rows) => setExams(rows))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
     if (tab === "bank") {
-      loadQuestionBank(bankSubject, bankSearch);
+      loadQuestionBank(bankExam, bankSubject, bankSearch);
     }
   }, [tab]);
 
-  async function loadQuestionBank(subj, search) {
+  function parseExamFilter(examKey) {
+    if (!examKey) return { examName: "", examYear: "" };
+    const [examName, examYear] = examKey.split("|||");
+    return { examName: examName || "", examYear: examYear || "" };
+  }
+
+  async function loadQuestionBank(examKey, subj, search, append = false) {
     setBankBusy(true);
     try {
-      const data = await fetchQuestions({ subject: subj, search, limit: 25, offset: 0 });
-      setBankData(data);
+      const { examName, examYear } = parseExamFilter(examKey);
+      const offset = append ? bankData.items.length : 0;
+      const data = await fetchQuestions({
+        examName,
+        examYear,
+        subject: subj,
+        search,
+        limit: 500,
+        offset,
+      });
+      setBankData((prev) =>
+        append
+          ? { total: data.total, items: [...prev.items, ...data.items] }
+          : data
+      );
     } catch {
       // handled gracefully via empty state
     } finally {
@@ -468,10 +494,33 @@ export default function App() {
           <section className="card">
             <div className="pane-header">
               <h2>Indexed Exam Question Bank ({bankData.total})</h2>
-              <span className="muted-note">Historical TNPSC 2025 questions in SQL + Qdrant</span>
+              <span className="muted-note">
+                Showing {bankData.items.length} of {bankData.total} questions
+              </span>
             </div>
 
             <div className="controls-grid" style={{ marginBottom: "1rem" }}>
+              <div className="field">
+                <label>Exam Paper & Year</label>
+                <select
+                  value={bankExam}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setBankExam(val);
+                    loadQuestionBank(val, bankSubject, bankSearch);
+                  }}
+                >
+                  <option value="">All Exam Papers</option>
+                  {exams.map((ex) => {
+                    const key = `${ex.exam_name}|||${ex.exam_year}`;
+                    return (
+                      <option key={key} value={key}>
+                        {ex.exam_name} — {ex.exam_year} ({ex.count})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
               <div className="field">
                 <label>Subject</label>
                 <select
@@ -479,7 +528,7 @@ export default function App() {
                   onChange={(e) => {
                     const val = e.target.value;
                     setBankSubject(val);
-                    loadQuestionBank(val, bankSearch);
+                    loadQuestionBank(bankExam, val, bankSearch);
                   }}
                 >
                   <option value="">All Subjects</option>
@@ -498,7 +547,7 @@ export default function App() {
                   value={bankSearch}
                   onChange={(e) => setBankSearch(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") loadQuestionBank(bankSubject, bankSearch);
+                    if (e.key === "Enter") loadQuestionBank(bankExam, bankSubject, bankSearch);
                   }}
                 />
               </div>
@@ -506,7 +555,7 @@ export default function App() {
                 <button
                   className="primary-btn"
                   type="button"
-                  onClick={() => loadQuestionBank(bankSubject, bankSearch)}
+                  onClick={() => loadQuestionBank(bankExam, bankSubject, bankSearch)}
                 >
                   {bankBusy ? "Searching..." : "Filter Questions"}
                 </button>
@@ -514,22 +563,51 @@ export default function App() {
             </div>
 
             <div className="matches-stack">
-              {bankData.items.map((q) => (
-                <article key={q.id} className="match-card">
-                  <div className="match-head">
-                    <div className="match-badges">
-                      <span className="badge accent">Q{q.question_number}</span>
-                      <span className="badge">
-                        {q.exam_name} ({q.exam_year})
-                      </span>
-                      <span className="badge">{q.subject}</span>
-                      <span className="badge">PDF p.{q.page_number}</span>
+              {bankData.items.map((q) => {
+                const optEntries = Object.entries(q.options || {}).sort(([a], [b]) =>
+                  a.localeCompare(b)
+                );
+                return (
+                  <article key={q.id} className="match-card">
+                    <div className="match-head">
+                      <div className="match-badges">
+                        <span className="badge accent">Q{q.question_number}</span>
+                        <span className="badge">
+                          {q.exam_name} ({q.exam_year})
+                        </span>
+                        <span className="badge">{q.subject}</span>
+                        <span className="badge">PDF p.{q.page_number}</span>
+                      </div>
                     </div>
-                  </div>
-                  <p className="question-stem">{q.question_text}</p>
-                </article>
-              ))}
+                    <p className="question-stem">{q.question_text}</p>
+                    {optEntries.length > 0 && (
+                      <div className="options-grid">
+                        {optEntries.map(([label, optText]) => (
+                          <div key={label}>
+                            <strong>({label})</strong> {optText}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
             </div>
+
+            {bankData.items.length < bankData.total && (
+              <div style={{ marginTop: "1rem", textAlign: "center" }}>
+                <button
+                  className="ghost-btn"
+                  type="button"
+                  disabled={bankBusy}
+                  onClick={() => loadQuestionBank(bankExam, bankSubject, bankSearch, true)}
+                >
+                  {bankBusy
+                    ? "Loading..."
+                    : `Load More (${bankData.total - bankData.items.length} remaining)`}
+                </button>
+              </div>
+            )}
           </section>
         )}
       </main>

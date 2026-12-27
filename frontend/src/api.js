@@ -28,9 +28,23 @@ export async function fetchSubjects() {
   return handleJson(res);
 }
 
-export async function fetchQuestions({ subject = "", search = "", limit = 20, offset = 0 } = {}) {
+export async function fetchExams() {
+  const res = await fetch(`${API_BASE}/exams`);
+  return handleJson(res);
+}
+
+export async function fetchQuestions({
+  subject = "",
+  examName = "",
+  examYear = "",
+  search = "",
+  limit = 500,
+  offset = 0,
+} = {}) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (subject) params.set("subject", subject);
+  if (examName) params.set("exam_name", examName);
+  if (String(examYear).trim()) params.set("exam_year", String(examYear).trim());
   if (search.trim()) params.set("search", search.trim());
   const res = await fetch(`${API_BASE}/questions?${params.toString()}`);
   return handleJson(res);

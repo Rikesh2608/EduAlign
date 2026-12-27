@@ -99,6 +99,25 @@ class TestEduAlignAPI(unittest.TestCase):
         self.assertEqual(subjects["General Studies / Aptitude"], 99)
 
     def test_questions_filter_and_search(self):
+        exams_res = self.client.get("/exams")
+        self.assertEqual(exams_res.status_code, 200)
+        self.assertEqual(
+            exams_res.json(),
+            [{"exam_name": "TNPSC Group II / IIA", "exam_year": 2025, "count": 199}],
+        )
+
+        all_2025 = self.client.get(
+            "/questions",
+            params={"exam_name": "TNPSC Group II / IIA", "exam_year": 2025, "limit": 500},
+        )
+        self.assertEqual(all_2025.status_code, 200)
+        self.assertEqual(all_2025.json()["total"], 199)
+        self.assertEqual(len(all_2025.json()["items"]), 199)
+
+        empty_year = self.client.get("/questions", params={"exam_year": 2020})
+        self.assertEqual(empty_year.status_code, 200)
+        self.assertEqual(empty_year.json()["total"], 0)
+
         res = self.client.get(
             "/questions",
             params={"subject": "General Studies / Aptitude", "search": "Civil disobedience", "limit": 5},

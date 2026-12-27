@@ -222,15 +222,37 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         ).all()
         return [{"subject": subj, "count": int(cnt)} for subj, cnt in rows]
 
+    @application.get("/exams")
+    def get_exams(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+        rows = db.execute(
+            select(ExamQuestion.exam_name, ExamQuestion.exam_year, func.count())
+            .group_by(ExamQuestion.exam_name, ExamQuestion.exam_year)
+            .order_by(ExamQuestion.exam_year.desc(), ExamQuestion.exam_name.asc())
+        ).all()
+        return [
+            {"exam_name": name, "exam_year": int(year), "count": int(cnt)}
+            for name, year, cnt in rows
+        ]
+
     @application.get("/questions")
     def get_questions(
         subject: str | None = Query(default=None),
+        exam_name: str | None = Query(default=None),
+        exam_year: int | None = Query(default=None),
         search: str | None = Query(default=None),
-        limit: int = Query(default=20, ge=1, le=200),
+        limit: int = Query(default=500, ge=1, le=2000),
         offset: int = Query(default=0, ge=0),
         db: Session = Depends(get_db),
     ) -> dict[str, Any]:
-        total, items = list_questions(db, subject=subject, search=search, limit=limit, offset=offset)
+        total, items = list_questions(
+            db,
+            subject=subject,
+            exam_name=exam_name,
+            exam_year=exam_year,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
         return {
             "total": total,
             "limit": limit,
