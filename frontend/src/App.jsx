@@ -4,6 +4,7 @@ import {
   fetchHealth,
   fetchQuestions,
   fetchSubjects,
+  getPdfUrl,
   mapText,
   mapUpload,
 } from "./api.js";
@@ -41,6 +42,29 @@ function HighlightedChunkText({ text, matchedWindow }) {
       <mark>{text.slice(idx, idx + cleanSpan.length)}</mark>
       {text.slice(idx + cleanSpan.length)}
     </p>
+  );
+}
+
+function PdfActions({ sourcePdf, pageNumber }) {
+  if (!sourcePdf) return null;
+  return (
+    <div className="pdf-actions">
+      <a
+        className="pdf-link"
+        href={getPdfUrl(sourcePdf, { page: pageNumber })}
+        target="_blank"
+        rel="noreferrer"
+      >
+        View PDF{pageNumber ? ` (p.${pageNumber})` : ""}
+      </a>
+      <a
+        className="pdf-link"
+        href={getPdfUrl(sourcePdf, { download: true })}
+        download={sourcePdf}
+      >
+        Download PDF
+      </a>
+    </div>
   );
 }
 
@@ -98,6 +122,8 @@ function QuestionMatchCard({ match, rank, isActive, onHover }) {
           <strong>Matched textbook span:</strong> {matched_window}
         </div>
       )}
+
+      <PdfActions sourcePdf={question.source_pdf} pageNumber={question.page_number} />
     </article>
   );
 }
@@ -562,6 +588,20 @@ export default function App() {
               </div>
             </div>
 
+            {(() => {
+              const { examName, examYear } = parseExamFilter(bankExam);
+              const selectedExam = exams.find(
+                (ex) => ex.exam_name === examName && String(ex.exam_year) === String(examYear)
+              );
+              const fallbackPdf = selectedExam?.source_pdf || exams[0]?.source_pdf;
+              if (!fallbackPdf) return null;
+              return (
+                <div style={{ marginBottom: "0.9rem" }}>
+                  <PdfActions sourcePdf={fallbackPdf} />
+                </div>
+              );
+            })()}
+
             <div className="matches-stack">
               {bankData.items.map((q) => {
                 const optEntries = Object.entries(q.options || {}).sort(([a], [b]) =>
@@ -589,6 +629,7 @@ export default function App() {
                         ))}
                       </div>
                     )}
+                    <PdfActions sourcePdf={q.source_pdf} pageNumber={q.page_number} />
                   </article>
                 );
               })}

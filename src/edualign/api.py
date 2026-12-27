@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -40,6 +41,7 @@ class AppContainer:
     retriever: Any
     model: Any
     dense_index: DenseQdrantIndex | None
+    pdf_dirs: tuple[Path, ...] = ()
     model_name: str = DEFAULT_MODEL_NAME
 
 
@@ -75,6 +77,7 @@ def create_production_container(project_root: Path | None = None) -> AppContaine
         retriever=retriever,
         model=model,
         dense_index=dense_idx,
+        pdf_dirs=(root, root / "data" / "raw", root / "data" / "raw" / "exams"),
         model_name=DEFAULT_MODEL_NAME,
     )
 
@@ -225,14 +228,69 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     @application.get("/exams")
     def get_exams(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
         rows = db.execute(
-            select(ExamQuestion.exam_name, ExamQuestion.exam_year, func.count())
-            .group_by(ExamQuestion.exam_name, ExamQuestion.exam_year)
+            select(
+                ExamQuestion.exam_name,
+                ExamQuestion.exam_year,
+                ExamQuestion.source_pdf,
+                func.count(),
+            )
+            .group_by(ExamQuestion.exam_name, ExamQuestion.exam_year, ExamQuestion.source_pdf)
             .order_by(ExamQuestion.exam_year.desc(), ExamQuestion.exam_name.asc())
         ).all()
         return [
-            {"exam_name": name, "exam_year": int(year), "count": int(cnt)}
-            for name, year, cnt in rows
+            {
+                "exam_name": name,
+                "exam_year": int(year),
+                "source_pdf": src_pdf,
+                "count": int(cnt),
+            }
+            for name, year, src_pdf, cnt in rows
         ]
+
+    @application.get("/pdfs/{filename}")
+    def get_exam_pdf(
+        filename: str,
+        download: bool = Query(default=False),
+        db: Session = Depends(get_db),
+        c: AppContainer = Depends(get_container),
+    ) -> FileResponse:
+        if (
+            "/" in filename
+            or "\\" in filename
+            or Path(filename).name != filename
+            or not filename.lower().endswith(".pdf")
+        ):
+            raise HTTPException(status_code=400, detail="Invalid PDF filename")
+
+        known = db.execute(
+            select(ExamQuestion.id).where(ExamQuestion.source_pdf == filename).limit(1)
+        ).first()
+        if known is None:
+            raise HTTPException(status_code=404, detail="Exam PDF not registered")
+
+        pdf_path: Path | None = None
+        for base_dir in c.pdf_dirs:
+            candidate = (base_dir / filename).resolve()
+            if candidate.is_file() and candidate.is_relative_to(base_dir.resolve()):
+                pdf_path = candidate
+                break
+
+        if pdf_path is None:
+            raise HTTPException(status_code=404, detail=f"PDF file '{filename}' not found on server")
+
+        if download:
+            return FileResponse(
+                path=pdf_path,
+                media_type="application/pdf",
+                filename=filename,
+                content_disposition_type="attachment",
+            )
+        return FileResponse(
+            path=pdf_path,
+            media_type="application/pdf",
+            filename=filename,
+            content_disposition_type="inline",
+        )
 
     @application.get("/questions")
     def get_questions(

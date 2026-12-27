@@ -81,6 +81,7 @@ class TestEduAlignAPI(unittest.TestCase):
             retriever=retriever,
             model=_FakeModel(),
             dense_index=None,
+            pdf_dirs=(self.project_root,),
             model_name="test-mock",
         )
         self.client = TestClient(create_app(container=container))
@@ -103,7 +104,14 @@ class TestEduAlignAPI(unittest.TestCase):
         self.assertEqual(exams_res.status_code, 200)
         self.assertEqual(
             exams_res.json(),
-            [{"exam_name": "TNPSC Group II / IIA", "exam_year": 2025, "count": 199}],
+            [
+                {
+                    "exam_name": "TNPSC Group II / IIA",
+                    "exam_year": 2025,
+                    "source_pdf": "11_2025_GE_WITH_GS_GRP_II_IIA.pdf",
+                    "count": 199,
+                }
+            ],
         )
 
         all_2025 = self.client.get(
@@ -178,6 +186,29 @@ class TestEduAlignAPI(unittest.TestCase):
         self.assertEqual(data["total_pages"], 1)
         self.assertGreaterEqual(data["num_chunks"], 1)
         self.assertEqual(len(data["chunks"][0]["matches"]), 3)
+
+    def test_pdf_view_download_and_security(self):
+        bad_ext = self.client.get("/pdfs/README.md")
+        self.assertEqual(bad_ext.status_code, 400)
+
+        traversal = self.client.get("/pdfs/..%2FREADME.md")
+        self.assertIn(traversal.status_code, (400, 404))
+
+        missing = self.client.get("/pdfs/nonexistent.pdf")
+        self.assertEqual(missing.status_code, 404)
+
+        exam_pdf = self.project_root / "11_2025_GE_WITH_GS_GRP_II_IIA.pdf"
+        if not exam_pdf.exists():
+            self.skipTest("Exam PDF not present")
+
+        inline_res = self.client.get(f"/pdfs/{exam_pdf.name}")
+        self.assertEqual(inline_res.status_code, 200)
+        self.assertEqual(inline_res.headers["content-type"], "application/pdf")
+        self.assertIn("inline", inline_res.headers["content-disposition"])
+
+        dl_res = self.client.get(f"/pdfs/{exam_pdf.name}", params={"download": "true"})
+        self.assertEqual(dl_res.status_code, 200)
+        self.assertIn("attachment", dl_res.headers["content-disposition"])
 
 
 if __name__ == "__main__":

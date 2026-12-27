@@ -246,6 +246,32 @@ body {
   cursor: pointer;
 }
 
+.pdf-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.6rem;
+}
+
+.pdf-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.28rem 0.62rem;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.pdf-link:hover {
+  background: var(--accent-soft);
+  border-color: #c7d7fe;
+}
+
 .error-banner {
   margin-top: 0.85rem;
   padding: 0.7rem 0.9rem;
