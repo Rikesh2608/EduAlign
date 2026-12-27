@@ -5,8 +5,8 @@ import {
   fetchQuestions,
   fetchSubjects,
   getPdfUrl,
-  mapText,
-  mapUpload,
+  mapTextStream,
+  mapUploadStream,
 } from "./api.js";
 
 const SAMPLE_PASSAGE = {
@@ -146,6 +146,7 @@ export default function App() {
   const [topK, setTopK] = useState(5);
   const [minScore, setMinScore] = useState(0.40);
   const [mappingBusy, setMappingBusy] = useState(false);
+  const [progress, setProgress] = useState({ percent: 0, message: "", completed: 0, total: 0 });
   const [mappingError, setMappingError] = useState("");
   const [mappedDoc, setMappedDoc] = useState(null);
   const [activeChunkIdx, setActiveChunkIdx] = useState(0);
@@ -216,30 +217,50 @@ export default function App() {
     e.preventDefault();
     setMappingError("");
     setMappingBusy(true);
+    setProgress({
+      percent: 5,
+      message: inputMode === "upload" ? "Uploading file..." : "Preparing text...",
+      completed: 0,
+      total: 0,
+    });
     try {
       let result;
       if (inputMode === "upload") {
         if (!selectedFile) {
           throw new Error("Please select a textbook PDF or scanned page image first.");
         }
-        result = await mapUpload({
+        result = await mapUploadStream({
           file: selectedFile,
           topK,
           subject: subjectFilter,
           minScore,
           startPage,
           endPage,
+          onProgress: (evt) =>
+            setProgress({
+              percent: evt.percent ?? 0,
+              message: evt.message ?? "",
+              completed: evt.completed ?? 0,
+              total: evt.total ?? 0,
+            }),
         });
       } else {
         if (textBody.trim().length < 5) {
           throw new Error("Please enter at least a sentence of textbook text.");
         }
-        result = await mapText({
+        result = await mapTextStream({
           title: textTitle,
           text: textBody,
           topK,
           subject: subjectFilter,
           minScore,
+          onProgress: (evt) =>
+            setProgress({
+              percent: evt.percent ?? 0,
+              message: evt.message ?? "",
+              completed: evt.completed ?? 0,
+              total: evt.total ?? 0,
+            }),
         });
       }
       setMappedDoc(result);
@@ -422,7 +443,7 @@ export default function App() {
 
               <div className="action-bar">
                 <button className="primary-btn" type="submit" disabled={mappingBusy}>
-                  {mappingBusy ? "Mapping Content..." : "Find Matching Exam Questions"}
+                  {mappingBusy ? `Mapping (${progress.percent}%)...` : "Find Matching Exam Questions"}
                 </button>
                 {mappedDoc && (
                   <span className="muted-note">
@@ -432,6 +453,26 @@ export default function App() {
                   </span>
                 )}
               </div>
+
+              {mappingBusy && (
+                <div className="progress-panel" role="status" aria-live="polite">
+                  <div className="progress-meta">
+                    <span>{progress.message || "Processing..."}</span>
+                    <span>
+                      {progress.total > 0
+                        ? `${progress.completed}/${progress.total} chunks · `
+                        : ""}
+                      {progress.percent}%
+                    </span>
+                  </div>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{ width: `${Math.max(4, progress.percent)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {mappingError && <div className="error-banner">{mappingError}</div>}
             </form>

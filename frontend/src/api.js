@@ -56,6 +56,94 @@ export async function fetchQuestions({
   return handleJson(res);
 }
 
+async function readNdjsonStream(res, onProgress) {
+  if (!res.ok) {
+    return handleJson(res);
+  }
+  if (!res.body) {
+    throw new Error("Streaming not supported by browser");
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalData = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const evt = JSON.parse(line);
+      if (evt.type === "progress" && onProgress) {
+        onProgress(evt);
+      } else if (evt.type === "error") {
+        throw new Error(evt.detail || "Mapping failed");
+      } else if (evt.type === "result") {
+        finalData = evt.data;
+      }
+    }
+  }
+
+  if (buffer.trim()) {
+    const evt = JSON.parse(buffer);
+    if (evt.type === "error") throw new Error(evt.detail || "Mapping failed");
+    if (evt.type === "result") finalData = evt.data;
+  }
+  if (!finalData) {
+    throw new Error("Mapping stream ended before returning results");
+  }
+  return finalData;
+}
+
+export async function mapTextStream({
+  title,
+  text,
+  topK = 5,
+  subject = "",
+  minScore = 0.40,
+  onProgress,
+}) {
+  const res = await fetch(`${API_BASE}/map/text/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: title.trim() || "Pasted Passage",
+      text,
+      top_k: Number(topK),
+      subject: subject || null,
+      min_score: Number(minScore),
+    }),
+  });
+  return readNdjsonStream(res, onProgress);
+}
+
+export async function mapUploadStream({
+  file,
+  topK = 5,
+  subject = "",
+  minScore = 0.40,
+  startPage = "",
+  endPage = "",
+  onProgress,
+}) {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("top_k", String(topK));
+  form.append("min_score", String(minScore));
+  if (subject) form.append("subject", subject);
+  if (String(startPage).trim()) form.append("start_page", String(startPage).trim());
+  if (String(endPage).trim()) form.append("end_page", String(endPage).trim());
+
+  const res = await fetch(`${API_BASE}/map/upload/stream`, {
+    method: "POST",
+    body: form,
+  });
+  return readNdjsonStream(res, onProgress);
+}
+
 export async function mapText({ title, text, topK = 5, subject = "", minScore = 0.40 }) {
   const res = await fetch(`${API_BASE}/map/text`, {
     method: "POST",

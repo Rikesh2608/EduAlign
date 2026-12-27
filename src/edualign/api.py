@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -126,6 +126,34 @@ def _serialize_match(match: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _map_single_chunk(
+    chunk: dict[str, Any],
+    container: AppContainer,
+    top_k: int,
+    subject: str | None,
+    min_score: float,
+) -> dict[str, Any]:
+    hits = container.retriever.search(
+        chunk["search_text"],
+        model=container.model,
+        top_k=top_k,
+        fusion="convex",
+        use_maxsim=True,
+        min_score=min_score,
+        subject=subject,
+    )
+    return {
+        "chunk_id": chunk["chunk_id"],
+        "section": chunk["section"],
+        "chunk_type": chunk.get("chunk_type", "main"),
+        "page_start": chunk["page_start"],
+        "page_end": chunk["page_end"],
+        "word_count": chunk["word_count"],
+        "text": chunk["text"],
+        "matches": hits,
+    }
+
+
 def _map_chunks(
     chunks: list[dict[str, Any]],
     container: AppContainer,
@@ -133,30 +161,123 @@ def _map_chunks(
     subject: str | None,
     min_score: float = DEFAULT_MIN_SCORE,
 ) -> list[dict[str, Any]]:
-    mapped = []
-    for chunk in chunks:
-        hits = container.retriever.search(
-            chunk["search_text"],
-            model=container.model,
-            top_k=top_k,
-            fusion="convex",
-            use_maxsim=True,
-            min_score=min_score,
-            subject=subject,
-        )
-        mapped.append(
+    return [_map_single_chunk(ch, container, top_k, subject, min_score) for ch in chunks]
+
+
+def _prepare_text_chunks(payload: MapTextRequest) -> list[dict[str, Any]]:
+    clean = " ".join(payload.text.split())
+    if len(clean.split()) > 260:
+        pseudo_page = [
             {
-                "chunk_id": chunk["chunk_id"],
-                "section": chunk["section"],
-                "chunk_type": chunk.get("chunk_type", "main"),
-                "page_start": chunk["page_start"],
-                "page_end": chunk["page_end"],
-                "word_count": chunk["word_count"],
-                "text": chunk["text"],
-                "matches": hits,
+                "pdf_page": 1,
+                "extraction_mode": "text",
+                "section": payload.title,
+                "ending_section": payload.title,
+                "main_paragraphs": [clean],
+                "sidebar_paragraphs": [],
+            }
+        ]
+        return chunk_document_pages(pseudo_page, book_name="pasted_text")
+    return [
+        {
+            "chunk_id": "pasted_text__c0001",
+            "book_name": "pasted_text",
+            "section": payload.title,
+            "chunk_type": "main",
+            "page_start": 1,
+            "page_end": 1,
+            "word_count": len(clean.split()),
+            "text": clean,
+            "search_text": f"{payload.title}: {clean}",
+        }
+    ]
+
+
+def _extract_upload_chunks(
+    raw_bytes: bytes,
+    ext: str,
+    filename: str,
+    start_page: int | None,
+    end_page: int | None,
+) -> tuple[list[dict[str, Any]], int, str]:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp.write(raw_bytes)
+            tmp_path = Path(tmp.name)
+
+        pages = extract_document_pages(tmp_path)
+        if start_page is not None or end_page is not None:
+            lo = start_page or 1
+            hi = end_page or len(pages)
+            pages = [p for p in pages if lo <= p["pdf_page"] <= hi]
+            if not pages:
+                raise HTTPException(status_code=400, detail=f"No pages found in range {lo}..{hi}")
+
+        chunks = chunk_document_pages(pages, book_name=Path(filename).stem)
+        if not chunks:
+            raise HTTPException(status_code=422, detail="No readable text chunks extracted")
+
+        file_type = "pdf" if ext == ".pdf" else "image"
+        return chunks, len(pages), file_type
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            os.unlink(tmp_path)
+
+
+def _ndjson_line(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False) + "\n"
+
+
+def _iter_chunk_progress_events(
+    chunks: list[dict[str, Any]],
+    filename: str,
+    file_type: str,
+    total_pages: int,
+    container: AppContainer,
+    top_k: int,
+    subject: str | None,
+    min_score: float,
+    base_percent: int = 15,
+):
+    total = len(chunks)
+    yield _ndjson_line(
+        {
+            "type": "progress",
+            "stage": "chunked",
+            "message": f"Prepared {total} chunk{'s' if total != 1 else ''} from {total_pages} page{'s' if total_pages != 1 else ''}. Matching questions...",
+            "completed": 0,
+            "total": total,
+            "percent": base_percent,
+        }
+    )
+    mapped = []
+    for idx, ch in enumerate(chunks, start=1):
+        mapped.append(_map_single_chunk(ch, container, top_k, subject, min_score))
+        pct = base_percent + int(((100 - base_percent) * idx) / max(1, total))
+        yield _ndjson_line(
+            {
+                "type": "progress",
+                "stage": "matching",
+                "message": f"Matched chunk {idx} of {total}: {ch.get('section') or ch['chunk_id']}",
+                "completed": idx,
+                "total": total,
+                "percent": min(99 if idx < total else 100, pct),
             }
         )
-    return mapped
+    yield _ndjson_line(
+        {
+            "type": "result",
+            "percent": 100,
+            "data": {
+                "filename": filename,
+                "file_type": file_type,
+                "total_pages": total_pages,
+                "num_chunks": len(mapped),
+                "chunks": _format_chunk_response(mapped),
+            },
+        }
+    )
 
 
 def _format_chunk_response(mapped_chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -323,34 +444,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         payload: MapTextRequest,
         c: AppContainer = Depends(get_container),
     ) -> dict[str, Any]:
-        clean = " ".join(payload.text.split())
-        if len(clean.split()) > 260:
-            pseudo_page = [
-                {
-                    "pdf_page": 1,
-                    "extraction_mode": "text",
-                    "section": payload.title,
-                    "ending_section": payload.title,
-                    "main_paragraphs": [clean],
-                    "sidebar_paragraphs": [],
-                }
-            ]
-            chunks = chunk_document_pages(pseudo_page, book_name="pasted_text")
-        else:
-            chunks = [
-                {
-                    "chunk_id": "pasted_text__c0001",
-                    "book_name": "pasted_text",
-                    "section": payload.title,
-                    "chunk_type": "main",
-                    "page_start": 1,
-                    "page_end": 1,
-                    "word_count": len(clean.split()),
-                    "text": clean,
-                    "search_text": f"{payload.title}: {clean}",
-                }
-            ]
-
+        chunks = _prepare_text_chunks(payload)
         mapped = _map_chunks(
             chunks,
             c,
@@ -358,7 +452,6 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             subject=payload.subject,
             min_score=payload.min_score,
         )
-
         return {
             "filename": payload.title,
             "file_type": "text",
@@ -366,6 +459,28 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             "num_chunks": len(mapped),
             "chunks": _format_chunk_response(mapped),
         }
+
+    @application.post("/map/text/stream")
+    def map_text_stream(
+        payload: MapTextRequest,
+        c: AppContainer = Depends(get_container),
+    ) -> StreamingResponse:
+        chunks = _prepare_text_chunks(payload)
+
+        def event_stream():
+            yield from _iter_chunk_progress_events(
+                chunks=chunks,
+                filename=payload.title,
+                file_type="text",
+                total_pages=1,
+                container=c,
+                top_k=payload.top_k,
+                subject=payload.subject,
+                min_score=payload.min_score,
+                base_percent=10,
+            )
+
+        return StreamingResponse(event_stream(), media_type="application/x-ndjson")
 
     @application.post("/map/upload")
     async def map_upload(
@@ -395,47 +510,87 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                tmp.write(raw_bytes)
-                tmp_path = Path(tmp.name)
-
-            pages = extract_document_pages(tmp_path)
-            if start_page is not None or end_page is not None:
-                lo = start_page or 1
-                hi = end_page or len(pages)
-                pages = [p for p in pages if lo <= p["pdf_page"] <= hi]
-                if not pages:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"No pages found in range {lo}..{hi}",
-                    )
-
-            book_name = Path(filename).stem
-            chunks = chunk_document_pages(pages, book_name=book_name)
-            if not chunks:
-                raise HTTPException(status_code=422, detail="No readable text chunks extracted")
-
-            mapped = _map_chunks(
-                chunks,
-                c,
-                top_k=top_k,
-                subject=normalized_subject,
-                min_score=min_score,
-            )
-            file_type = "pdf" if ext == ".pdf" else "image"
-        finally:
-            if tmp_path is not None and tmp_path.exists():
-                os.unlink(tmp_path)
-
+        chunks, total_pages, file_type = _extract_upload_chunks(
+            raw_bytes, ext, filename, start_page, end_page
+        )
+        mapped = _map_chunks(
+            chunks,
+            c,
+            top_k=top_k,
+            subject=normalized_subject,
+            min_score=min_score,
+        )
         return {
             "filename": filename,
             "file_type": file_type,
-            "total_pages": len(pages),
+            "total_pages": total_pages,
             "num_chunks": len(mapped),
             "chunks": _format_chunk_response(mapped),
         }
+
+    @application.post("/map/upload/stream")
+    async def map_upload_stream(
+        file: UploadFile = File(...),
+        top_k: int = Form(default=5),
+        subject: str | None = Form(default=None),
+        min_score: float = Form(default=DEFAULT_MIN_SCORE),
+        start_page: int | None = Form(default=None),
+        end_page: int | None = Form(default=None),
+        c: AppContainer = Depends(get_container),
+    ) -> StreamingResponse:
+        if not 1 <= top_k <= 20:
+            raise HTTPException(status_code=422, detail="top_k must be between 1 and 20")
+        if not 0.0 <= min_score <= 1.0:
+            raise HTTPException(status_code=422, detail="min_score must be between 0.0 and 1.0")
+
+        filename = file.filename or "upload"
+        ext = Path(filename).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext}'. Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}",
+            )
+
+        normalized_subject = subject.strip() if subject and subject.strip() else None
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+        def event_stream():
+            yield _ndjson_line(
+                {
+                    "type": "progress",
+                    "stage": "extracting",
+                    "message": f"Extracting text from {filename}...",
+                    "completed": 0,
+                    "total": 0,
+                    "percent": 5,
+                }
+            )
+            try:
+                chunks, total_pages, file_type = _extract_upload_chunks(
+                    raw_bytes, ext, filename, start_page, end_page
+                )
+            except HTTPException as exc:
+                yield _ndjson_line({"type": "error", "detail": str(exc.detail)})
+                return
+            except Exception as exc:
+                yield _ndjson_line({"type": "error", "detail": str(exc)})
+                return
+
+            yield from _iter_chunk_progress_events(
+                chunks=chunks,
+                filename=filename,
+                file_type=file_type,
+                total_pages=total_pages,
+                container=c,
+                top_k=top_k,
+                subject=normalized_subject,
+                min_score=min_score,
+                base_percent=20,
+            )
+
+        return StreamingResponse(event_stream(), media_type="application/x-ndjson")
 
     return application
 

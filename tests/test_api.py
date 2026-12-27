@@ -210,6 +210,38 @@ class TestEduAlignAPI(unittest.TestCase):
         self.assertEqual(dl_res.status_code, 200)
         self.assertIn("attachment", dl_res.headers["content-disposition"])
 
+    def test_streaming_progress_endpoints(self):
+        res = self.client.post(
+            "/map/text/stream",
+            json={
+                "title": "Salt March Stream",
+                "text": "Mahatma Gandhi led the Salt March in 1930.",
+                "top_k": 3,
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        events = [json.loads(line) for line in res.text.strip().splitlines() if line.strip()]
+        types = [e["type"] for e in events]
+        self.assertIn("progress", types)
+        self.assertEqual(events[-1]["type"], "result")
+        self.assertEqual(events[-1]["percent"], 100)
+        self.assertEqual(events[-1]["data"]["num_chunks"], 1)
+
+        if not self.ncert_pdf.exists():
+            self.skipTest("NCERT textbook PDF not present")
+
+        with self.ncert_pdf.open("rb") as fh:
+            up_res = self.client.post(
+                "/map/upload/stream",
+                files={"file": (self.ncert_pdf.name, fh, "application/pdf")},
+                data={"top_k": "3", "min_score": "0.0", "start_page": "11", "end_page": "12"},
+            )
+        self.assertEqual(up_res.status_code, 200)
+        up_events = [json.loads(line) for line in up_res.text.strip().splitlines() if line.strip()]
+        self.assertEqual(up_events[0]["stage"], "extracting")
+        self.assertEqual(up_events[-1]["type"], "result")
+        self.assertEqual(up_events[-1]["data"]["total_pages"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
