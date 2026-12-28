@@ -10,7 +10,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DEFAULT_GEMINI_MODEL = os.getenv("EDUALIGN_GEMINI_MODEL", "gemini-3.5-flash-lite")
+DEFAULT_DECISION_MODEL = os.getenv("EDUALIGN_DECISION_MODEL", "gemini-decision-2")
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
 VERDICT_CORE = "core_match"
 VERDICT_PARTIAL = "partial_match"
@@ -201,17 +203,140 @@ def _apply_judgments(
     return verified
 
 
+_DECISION_CRITERIA = {
+    VERDICT_CORE: (
+        "The excerpt directly explains or teaches the main topic, event, law, person, or concept tested by the question."
+    ),
+    VERDICT_PARTIAL: (
+        "The question has multiple distinct items or events (e.g., chronological list or match-the-following) "
+        "and the excerpt genuinely teaches at least one major item as a real topic."
+    ),
+    VERDICT_IRRELEVANT: (
+        "Superficial or coincidental keyword overlap, unrelated subject, or only a passing or hypothetical "
+        "mention without teaching the tested concept."
+    ),
+}
+
+
+def _is_decision_model(model_name: str) -> bool:
+    return str(model_name or "").strip().lower().startswith("gemini-decision")
+
+
+def _build_decision_payload(
+    section: str,
+    chunk_text: str,
+    matches: list[dict[str, Any]],
+    model_name: str,
+) -> dict[str, Any]:
+    questions: dict[str, dict[str, Any]] = {}
+    for idx, m in enumerate(matches):
+        q = m["question"]
+        opts = " | ".join(
+            f"({k}) {v}"
+            for k, v in sorted((q.get("options") or {}).items())
+            if k != "E"
+        )
+        questions[f"q_{idx}"] = {
+            "type": "choice",
+            "instructions": (
+                "Decide whether the textbook excerpt actually teaches the concepts tested by this exam question.\n"
+                f"Question #{q['question_number']} [{q.get('subject', '')}]: {q['question_text']}\n"
+                f"Options: {opts}"
+            ),
+            "criteria": _DECISION_CRITERIA,
+        }
+    return {
+        "model": model_name,
+        "input": f"Textbook Section: {section}\nTextbook Excerpt:\n{chunk_text}",
+        "questions": questions,
+    }
+
+
+def _post_gemini_decisions(
+    section: str,
+    chunk_text: str,
+    matches: list[dict[str, Any]],
+    api_key: str,
+    model_name: str,
+    include_partial: bool,
+    timeout: float,
+    http_post=None,
+    max_retries: int = 2,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    payload = _build_decision_payload(section, chunk_text, matches, model_name)
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    allowed = {VERDICT_CORE, VERDICT_PARTIAL} if include_partial else {VERDICT_CORE}
+
+    last_warning: str | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            if http_post is not None:
+                resp = http_post(GEMINI_DECISIONS_URL, headers=headers, json=payload, timeout=timeout)
+            else:
+                resp = httpx.post(GEMINI_DECISIONS_URL, headers=headers, json=payload, timeout=timeout)
+
+            if resp.status_code == 200:
+                data = resp.json()
+                # Support standard Decisions API format and generateContent mocks
+                if "answers" in data:
+                    answers = data["answers"]
+                    verified: list[dict[str, Any]] = []
+                    for idx, match in enumerate(matches):
+                        ans = answers.get(f"q_{idx}")
+                        if not ans:
+                            verified.append(match)
+                            continue
+                        verdict = ans.get("choice", VERDICT_CORE)
+                        if verdict not in allowed:
+                            continue
+                        probs = ans.get("probabilities") or {}
+                        prob = float(probs.get(verdict, ans.get("confidence", 0.0)))
+                        label = "Core match" if verdict == VERDICT_CORE else "Partial match"
+                        verified.append(
+                            {
+                                **match,
+                                "ai_verdict": verdict,
+                                "ai_reason": f"Decision 2: {label} ({prob:.0%} confidence)",
+                            }
+                        )
+                    return verified, None
+                if "candidates" in data:
+                    raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+                    return _apply_judgments(matches, json.loads(raw_text), include_partial), None
+                return matches, "Unexpected Gemini Decisions API response; showing Stage-1 matches."
+
+            err_msg = f"HTTP {resp.status_code}"
+            try:
+                api_err = resp.json().get("error", {}).get("message")
+                if api_err:
+                    err_msg = f"HTTP {resp.status_code}: {api_err[:140]}"
+            except Exception:
+                pass
+            last_warning = f"Gemini Decisions API returned {err_msg}; showing Stage-1 matches."
+            if resp.status_code in (429, 503) and attempt < max_retries:
+                time.sleep(0.8 * (2**attempt))
+                continue
+            return None, last_warning
+        except Exception as exc:
+            last_warning = f"Gemini Decisions verification failed ({exc}); showing Stage-1 matches."
+            if attempt < max_retries:
+                time.sleep(0.8 * (2**attempt))
+                continue
+            return None, last_warning
+    return None, last_warning
+
+
 def verify_chunk_matches_with_gemini(
     section: str,
     chunk_text: str,
     matches: list[dict[str, Any]],
     api_key: str | None = None,
-    model_name: str = DEFAULT_GEMINI_MODEL,
+    model_name: str = DEFAULT_DECISION_MODEL,
     include_partial: bool = True,
     timeout: float = 20.0,
     http_post=None,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Verify Stage-1 retrieved candidates via Gemini structured JSON output.
+    """Verify Stage-1 retrieved candidates via Gemini Decisions API (default) or generateContent.
 
     Returns (filtered_matches, warning_or_none). Never drops Stage-1 matches on API failure.
     """
@@ -221,6 +346,21 @@ def verify_chunk_matches_with_gemini(
     resolved_key = resolve_gemini_api_key(api_key)
     if not resolved_key:
         return matches, "Gemini API key not configured; showing unverified Stage-1 matches."
+
+    if _is_decision_model(model_name):
+        kept, warning = _post_gemini_decisions(
+            section=section,
+            chunk_text=chunk_text,
+            matches=matches,
+            api_key=resolved_key,
+            model_name=model_name,
+            include_partial=include_partial,
+            timeout=timeout,
+            http_post=http_post,
+        )
+        if kept is None:
+            return matches, warning
+        return kept, None
 
     judgments, warning = _post_gemini_json(
         prompt=_build_verification_prompt(section, chunk_text, matches),
@@ -238,16 +378,17 @@ def verify_chunk_matches_with_gemini(
 def verify_chunks_batch_with_gemini(
     chunk_items: list[dict[str, Any]],
     api_key: str | None = None,
-    model_name: str = DEFAULT_GEMINI_MODEL,
+    model_name: str = DEFAULT_DECISION_MODEL,
     include_partial: bool = True,
     timeout: float = 30.0,
     max_chunks_per_call: int = 6,
-    max_workers: int = 2,
+    max_workers: int = 4,
     http_post=None,
 ) -> dict[str, tuple[list[dict[str, Any]], str | None]]:
-    """Verify candidate matches across multiple chunks in batched Gemini API requests.
+    """Verify candidate matches across multiple chunks concurrently with Gemini.
 
-    Returns {chunk_id: (filtered_matches, warning_or_none)}. Never drops Stage-1 matches on failure.
+    For Decision models (`gemini-decision-2`), runs one shared-prefill Decisions API call per chunk
+    concurrently; for generative models, batches up to `max_chunks_per_call` chunks per request.
     """
     pending = [item for item in chunk_items if item.get("matches")]
     results: dict[str, tuple[list[dict[str, Any]], str | None]] = {
@@ -261,6 +402,30 @@ def verify_chunks_batch_with_gemini(
         warn = "Gemini API key not configured; showing unverified Stage-1 matches."
         for item in pending:
             results[item["chunk_id"]] = (item["matches"], warn)
+        return results
+
+    if _is_decision_model(model_name):
+        def _run_decision(item: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str | None]:
+            kept, warn = verify_chunk_matches_with_gemini(
+                section=item.get("section", ""),
+                chunk_text=item["text"],
+                matches=item["matches"],
+                api_key=resolved_key,
+                model_name=model_name,
+                include_partial=include_partial,
+                timeout=timeout,
+                http_post=http_post,
+            )
+            return item["chunk_id"], kept, warn
+
+        if len(pending) == 1:
+            cid, kept, warn = _run_decision(pending[0])
+            results[cid] = (kept, warn)
+            return results
+
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(pending))) as pool:
+            for cid, kept, warn in pool.map(_run_decision, pending):
+                results[cid] = (kept, warn)
         return results
 
     batches = [

@@ -380,12 +380,74 @@ class TestEduAlignAPI(unittest.TestCase):
         out = verify_chunks_batch_with_gemini(
             chunk_items,
             api_key="dummy-key",
+            model_name="gemini-3.5-flash-lite",
             include_partial=True,
             http_post=_mock_post,
         )
         self.assertEqual(attempts["count"], 2)
         self.assertEqual([m["question"]["question_number"] for m in out["c1"][0]], [182])
         self.assertEqual([m["question"]["question_number"] for m in out["c2"][0]], [108])
+
+    def test_gemini_decision2_filtering(self):
+        from src.edualign.verifier import DEFAULT_DECISION_MODEL, verify_chunks_batch_with_gemini
+
+        self.assertEqual(DEFAULT_DECISION_MODEL, "gemini-decision-2")
+        chunk_items = [
+            {
+                "chunk_id": "c1",
+                "section": "1.3 Why Non-cooperation?",
+                "text": "Non-cooperation text teaching boycott of courts.",
+                "matches": [
+                    {"score": 0.65, "question": {"question_number": 182, "subject": "GS", "question_text": "Non-Cooperation boycott", "options": {"A": "Courts"}}},
+                    {"score": 0.55, "question": {"question_number": 132, "subject": "GS", "question_text": "Civil disobedience chronology", "options": {"A": "..."}}},
+                    {"score": 0.50, "question": {"question_number": 108, "subject": "GS", "question_text": "Multi-event match", "options": {"A": "..."}}},
+                ],
+            }
+        ]
+
+        attempts = {"count": 0}
+
+        class _DecisionResp:
+            def __init__(self, code: int):
+                self.status_code = code
+
+            def json(self):
+                if self.status_code != 200:
+                    return {"error": {"message": "Temporary 503"}}
+                return {
+                    "answers": {
+                        "q_0": {"choice": "core_match", "confidence": 0.95, "probabilities": {"core_match": 0.95, "partial_match": 0.03, "irrelevant": 0.02}},
+                        "q_1": {"choice": "irrelevant", "confidence": 0.94, "probabilities": {"core_match": 0.02, "partial_match": 0.04, "irrelevant": 0.94}},
+                        "q_2": {"choice": "partial_match", "confidence": 0.82, "probabilities": {"core_match": 0.10, "partial_match": 0.82, "irrelevant": 0.08}},
+                    }
+                }
+
+        def _mock_decision_post(url, **kwargs):
+            self.assertTrue(url.endswith("/v1beta/decisions"))
+            self.assertEqual(kwargs["json"]["model"], "gemini-decision-2")
+            attempts["count"] += 1
+            return _DecisionResp(503 if attempts["count"] == 1 else 200)
+
+        out_partial = verify_chunks_batch_with_gemini(
+            chunk_items,
+            api_key="dummy-key",
+            include_partial=True,
+            http_post=_mock_decision_post,
+        )
+        self.assertEqual(attempts["count"], 2)
+        kept, warn = out_partial["c1"]
+        self.assertIsNone(warn)
+        self.assertEqual([m["question"]["question_number"] for m in kept], [182, 108])
+        self.assertEqual(kept[0]["ai_verdict"], "core_match")
+        self.assertIn("95%", kept[0]["ai_reason"])
+
+        out_core = verify_chunks_batch_with_gemini(
+            chunk_items,
+            api_key="dummy-key",
+            include_partial=False,
+            http_post=lambda *a, **kw: _DecisionResp(200),
+        )
+        self.assertEqual([m["question"]["question_number"] for m in out_core["c1"][0]], [182])
 
 
 if __name__ == "__main__":

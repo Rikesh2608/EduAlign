@@ -861,7 +861,7 @@ export default function App() {
                     checked={aiVerify}
                     onChange={(e) => setAiVerify(e.target.checked)}
                   />
-                  <span>AI Verify with Gemini 3.5 Flash-Lite (filters passing-mention false positives)</span>
+                  <span>AI Verify with Gemini Decision 2 (filters passing-mention false positives)</span>
                 </label>
 
                 {aiVerify && (
