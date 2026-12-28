@@ -205,15 +205,18 @@ def _apply_judgments(
 
 _DECISION_CRITERIA = {
     VERDICT_CORE: (
-        "The excerpt directly explains or teaches the main topic, event, law, person, or concept tested by the question."
+        "The excerpt teaches, explains, or directly states the core concept, fact, claim, event, "
+        "or answer tested by the question (including verbatim or paraphrased statements matching "
+        "the question stem or its Assertion/Reason)."
     ),
     VERDICT_PARTIAL: (
-        "The question has multiple distinct items or events (e.g., chronological list or match-the-following) "
-        "and the excerpt genuinely teaches at least one major item as a real topic."
+        "The excerpt teaches or states at least one substantive claim, sub-statement, or item in a "
+        "multi-part question (e.g., covers Assertion [A] or Reason [R] or one item in a Match or "
+        "chronology list), even if other parts are outside this excerpt."
     ),
     VERDICT_IRRELEVANT: (
-        "Superficial or coincidental keyword overlap, unrelated subject, or only a passing or hypothetical "
-        "mention without teaching the tested concept."
+        "Unrelated topic, coincidental keyword overlap, or merely a passing or hypothetical "
+        "mention without teaching or stating the tested concept."
     ),
 }
 
@@ -231,17 +234,21 @@ def _build_decision_payload(
     questions: dict[str, dict[str, Any]] = {}
     for idx, m in enumerate(matches):
         q = m["question"]
-        opts = " | ".join(
-            f"({k}) {v}"
-            for k, v in sorted((q.get("options") or {}).items())
-            if k != "E"
-        )
+        qtype = q.get("question_type", "mcq")
+        if qtype in {"assertion_reason", "match", "statement", "order"}:
+            q_body = f"Question #{q['question_number']} [{q.get('subject', '')}]: {q['question_text']}"
+        else:
+            opts = " | ".join(
+                f"({k}) {v}"
+                for k, v in sorted((q.get("options") or {}).items())
+                if k != "E"
+            )
+            q_body = f"Question #{q['question_number']} [{q.get('subject', '')}]: {q['question_text']}\nOptions: {opts}"
         questions[f"q_{idx}"] = {
             "type": "choice",
             "instructions": (
-                "Decide whether the textbook excerpt actually teaches the concepts tested by this exam question.\n"
-                f"Question #{q['question_number']} [{q.get('subject', '')}]: {q['question_text']}\n"
-                f"Options: {opts}"
+                "Evaluate how well the textbook excerpt matches this exam question:\n"
+                f"{q_body}"
             ),
             "criteria": _DECISION_CRITERIA,
         }

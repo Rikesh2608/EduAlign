@@ -5,7 +5,7 @@ from typing import Any
 AR_DETECT_A_RE = re.compile(r"Assertion\s*(?:\[[Aa]\]|\([Aa]\)|:)", re.IGNORECASE)
 AR_DETECT_R_RE = re.compile(r"Reason\s*(?:\[[Rr]\]|\([Rr]\)|:)", re.IGNORECASE)
 AR_INLINE_BREAK_RE = re.compile(
-    r"\s*(Assertion\s*(?:\[[Aa]\]|\([Aa]\))?\s*[:\-–]?|Reason\s*(?:\[[Rr]\]|\([Rr]\))?\s*[:\-–]?)",
+    r"\s*(Assertion\s*(?:\[[Aa]\]|\([Aa]\))\s*[:\-–]?|Assertion\s*:|Reason\s*(?:\[[Rr]\]|\([Rr]\))\s*[:\-–]?|Reason\s*:)",
     re.IGNORECASE,
 )
 AR_A_LINE_RE = re.compile(r"^Assertion\s*(?:\[[Aa]\]|\([Aa]\))?\s*[:\-–]?\s*(.*)$", re.IGNORECASE)
