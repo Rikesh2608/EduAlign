@@ -31,22 +31,10 @@ def _is_grid_or_code_line(line: str) -> bool:
 
 
 def normalize_question_blanks(text: str) -> str:
-    """Turn OCR wide gaps inside prose sentences into visible '______' blanks while keeping table columns."""
-    allow_gap_blanks = not _NON_BLANK_QUESTION_RE.search(text)
+    """Normalize genuine underline/em-dash blanks into '______' without turning layout gaps into fake blanks."""
     out_lines: list[str] = []
-    for idx, raw_line in enumerate(text.splitlines()):
-        line = re.sub(r"_{3,}", "______", raw_line)
-        stripped = line.strip()
-        if (
-            allow_gap_blanks
-            and "    " in line
-            and not _TABLE_GAP_LINE_RE.match(stripped)
-            and not _is_grid_or_code_line(stripped)
-            and "→" not in line
-        ):
-            line = re.sub(r"(?<=\S) {4,}(?=\S)", " ______ ", line)
-        if idx == 0 and allow_gap_blanks and _LEADING_BLANK_VERB_RE.match(line.lstrip()):
-            line = "______ " + line.lstrip()
+    for raw_line in text.splitlines():
+        line = re.sub(r"_{3,}|—{3,}", "______", raw_line)
         out_lines.append(line)
     return "\n".join(out_lines)
 
