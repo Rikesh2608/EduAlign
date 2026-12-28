@@ -536,6 +536,8 @@ export default function App() {
   const [bankExam, setBankExam] = useState("");
   const [bankSubject, setBankSubject] = useState("");
   const [bankSearch, setBankSearch] = useState("");
+  const [bankPage, setBankPage] = useState(1);
+  const [bankPageSize, setBankPageSize] = useState(15);
   const [bankData, setBankData] = useState({ total: 0, items: [] });
   const [bankBusy, setBankBusy] = useState(false);
 
@@ -561,7 +563,7 @@ export default function App() {
 
   useEffect(() => {
     if (tab === "bank") {
-      loadQuestionBank(bankExam, bankSubject, bankSearch);
+      loadQuestionBank(bankExam, bankSubject, bankSearch, bankPage, bankPageSize);
     }
   }, [tab]);
 
@@ -571,29 +573,51 @@ export default function App() {
     return { examName: examName || "", examYear: examYear || "" };
   }
 
-  async function loadQuestionBank(examKey, subj, search, append = false) {
+  async function loadQuestionBank(
+    examKey,
+    subj,
+    search,
+    page = 1,
+    pageSize = bankPageSize,
+    scrollTop = false
+  ) {
     setBankBusy(true);
     try {
       const { examName, examYear } = parseExamFilter(examKey);
-      const offset = append ? bankData.items.length : 0;
+      const safePage = Math.max(1, page);
+      const offset = (safePage - 1) * pageSize;
       const data = await fetchQuestions({
         examName,
         examYear,
         subject: subj,
         search,
-        limit: 500,
+        limit: pageSize,
         offset,
       });
-      setBankData((prev) =>
-        append
-          ? { total: data.total, items: [...prev.items, ...data.items] }
-          : data
-      );
+      setBankPage(safePage);
+      setBankData(data);
+      if (scrollTop) {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
     } catch {
       // handled gracefully via empty state
     } finally {
       setBankBusy(false);
     }
+  }
+
+  function getPaginationItems(currentPage, totalPages) {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const items = [1];
+    const start = Math.max(2, currentPage - 1);
+    const end = Math.min(totalPages - 1, currentPage + 1);
+    if (start > 2) items.push("...");
+    for (let p = start; p <= end; p++) items.push(p);
+    if (end < totalPages - 1) items.push("...");
+    items.push(totalPages);
+    return items;
   }
 
   async function handleRunMapping(e) {
@@ -1004,7 +1028,11 @@ export default function App() {
             <div className="pane-header">
               <h2>Indexed Exam Question Bank ({bankData.total})</h2>
               <span className="muted-note">
-                Showing {bankData.items.length} of {bankData.total} questions
+                {bankData.total === 0
+                  ? "No matching questions"
+                  : `Showing ${(bankPage - 1) * bankPageSize + 1}–${
+                      (bankPage - 1) * bankPageSize + bankData.items.length
+                    } of ${bankData.total} questions`}
               </span>
             </div>
 
@@ -1016,7 +1044,7 @@ export default function App() {
                   onChange={(e) => {
                     const val = e.target.value;
                     setBankExam(val);
-                    loadQuestionBank(val, bankSubject, bankSearch);
+                    loadQuestionBank(val, bankSubject, bankSearch, 1, bankPageSize);
                   }}
                 >
                   <option value="">All Exam Papers</option>
@@ -1037,7 +1065,7 @@ export default function App() {
                   onChange={(e) => {
                     const val = e.target.value;
                     setBankSubject(val);
-                    loadQuestionBank(bankExam, val, bankSearch);
+                    loadQuestionBank(bankExam, val, bankSearch, 1, bankPageSize);
                   }}
                 >
                   <option value="">All Subjects</option>
@@ -1056,15 +1084,33 @@ export default function App() {
                   value={bankSearch}
                   onChange={(e) => setBankSearch(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") loadQuestionBank(bankExam, bankSubject, bankSearch);
+                    if (e.key === "Enter")
+                      loadQuestionBank(bankExam, bankSubject, bankSearch, 1, bankPageSize);
                   }}
                 />
+              </div>
+              <div className="field">
+                <label>Per Page</label>
+                <select
+                  value={bankPageSize}
+                  onChange={(e) => {
+                    const size = Number(e.target.value);
+                    setBankPageSize(size);
+                    loadQuestionBank(bankExam, bankSubject, bankSearch, 1, size);
+                  }}
+                >
+                  <option value={10}>10 questions</option>
+                  <option value={15}>15 questions</option>
+                  <option value={20}>20 questions</option>
+                </select>
               </div>
               <div className="field" style={{ alignSelf: "end" }}>
                 <button
                   className="primary-btn"
                   type="button"
-                  onClick={() => loadQuestionBank(bankExam, bankSubject, bankSearch)}
+                  onClick={() =>
+                    loadQuestionBank(bankExam, bankSubject, bankSearch, 1, bankPageSize)
+                  }
                 >
                   {bankBusy ? "Searching..." : "Filter Questions"}
                 </button>
@@ -1118,20 +1164,101 @@ export default function App() {
               })}
             </div>
 
-            {bankData.items.length < bankData.total && (
-              <div style={{ marginTop: "1rem", textAlign: "center" }}>
-                <button
-                  className="ghost-btn"
-                  type="button"
-                  disabled={bankBusy}
-                  onClick={() => loadQuestionBank(bankExam, bankSubject, bankSearch, true)}
-                >
-                  {bankBusy
-                    ? "Loading..."
-                    : `Load More (${bankData.total - bankData.items.length} remaining)`}
-                </button>
-              </div>
-            )}
+            {(() => {
+              const totalPages = Math.max(1, Math.ceil(bankData.total / bankPageSize));
+              if (bankData.total === 0) return null;
+              return (
+                <div className="pagination-bar">
+                  <button
+                    className="page-btn"
+                    type="button"
+                    disabled={bankBusy || bankPage <= 1}
+                    onClick={() =>
+                      loadQuestionBank(bankExam, bankSubject, bankSearch, 1, bankPageSize, true)
+                    }
+                  >
+                    First
+                  </button>
+                  <button
+                    className="page-btn"
+                    type="button"
+                    disabled={bankBusy || bankPage <= 1}
+                    onClick={() =>
+                      loadQuestionBank(
+                        bankExam,
+                        bankSubject,
+                        bankSearch,
+                        bankPage - 1,
+                        bankPageSize,
+                        true
+                      )
+                    }
+                  >
+                    Prev
+                  </button>
+                  {getPaginationItems(bankPage, totalPages).map((item, idx) =>
+                    item === "..." ? (
+                      <span key={`e-${idx}`} className="page-ellipsis">
+                        ...
+                      </span>
+                    ) : (
+                      <button
+                        key={item}
+                        className={`page-btn ${item === bankPage ? "active" : ""}`}
+                        type="button"
+                        disabled={bankBusy || item === bankPage}
+                        onClick={() =>
+                          loadQuestionBank(
+                            bankExam,
+                            bankSubject,
+                            bankSearch,
+                            item,
+                            bankPageSize,
+                            true
+                          )
+                        }
+                      >
+                        {item}
+                      </button>
+                    )
+                  )}
+                  <button
+                    className="page-btn"
+                    type="button"
+                    disabled={bankBusy || bankPage >= totalPages}
+                    onClick={() =>
+                      loadQuestionBank(
+                        bankExam,
+                        bankSubject,
+                        bankSearch,
+                        bankPage + 1,
+                        bankPageSize,
+                        true
+                      )
+                    }
+                  >
+                    Next
+                  </button>
+                  <button
+                    className="page-btn"
+                    type="button"
+                    disabled={bankBusy || bankPage >= totalPages}
+                    onClick={() =>
+                      loadQuestionBank(
+                        bankExam,
+                        bankSubject,
+                        bankSearch,
+                        totalPages,
+                        bankPageSize,
+                        true
+                      )
+                    }
+                  >
+                    Last
+                  </button>
+                </div>
+              );
+            })()}
           </section>
         )}
       </main>
