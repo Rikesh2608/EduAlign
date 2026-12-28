@@ -424,13 +424,6 @@ function PdfActions({ sourcePdf, pageNumber }) {
       >
         View PDF{pageNumber ? ` (p.${pageNumber})` : ""}
       </a>
-      <a
-        className="pdf-link"
-        href={getPdfUrl(sourcePdf, { download: true })}
-        download={sourcePdf}
-      >
-        Download PDF
-      </a>
     </div>
   );
 }

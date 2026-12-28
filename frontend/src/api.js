@@ -33,9 +33,8 @@ export async function fetchExams() {
   return handleJson(res);
 }
 
-export function getPdfUrl(filename, { page = null, download = false } = {}) {
+export function getPdfUrl(filename, { page = null } = {}) {
   const base = `${API_BASE}/pdfs/${encodeURIComponent(filename)}`;
-  if (download) return `${base}?download=true`;
   return page ? `${base}#page=${page}` : base;
 }
 
