@@ -205,18 +205,18 @@ def _apply_judgments(
 
 _DECISION_CRITERIA = {
     VERDICT_CORE: (
-        "The excerpt teaches, explains, or directly states the core concept, fact, claim, event, "
-        "or answer tested by the question (including verbatim or paraphrased statements matching "
-        "the question stem or its Assertion/Reason)."
+        "The excerpt teaches, explains, or directly names or states the exact core event, topic, "
+        "concept, claim, or fact tested by the question (including a short heading, 1-sentence claim, "
+        "or verbatim phrase matching the question's main subject)."
     ),
     VERDICT_PARTIAL: (
-        "The excerpt teaches or states at least one substantive claim, sub-statement, or item in a "
-        "multi-part question (e.g., covers Assertion [A] or Reason [R] or one item in a Match or "
+        "The excerpt teaches, states, or directly names at least one substantive sub-claim or item "
+        "in a multi-part question (e.g., Assertion [A], Reason [R], or one item in a Match or "
         "chronology list), even if other parts are outside this excerpt."
     ),
     VERDICT_IRRELEVANT: (
-        "Unrelated topic, coincidental keyword overlap, or merely a passing or hypothetical "
-        "mention without teaching or stating the tested concept."
+        "Unrelated topic, different event or person, generic incidental mention of a broad category "
+        "(like a logic puzzle merely listing a sport or word), or a hypothetical passing mention."
     ),
 }
 
