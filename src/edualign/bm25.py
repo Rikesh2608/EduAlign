@@ -4,6 +4,8 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from src.edualign.question_struct import build_search_text
+
 STOPWORDS = frozenset(
     {
         "a", "about", "all", "also", "among", "an", "and", "answer", "any", "are",
@@ -31,9 +33,11 @@ def tokenize(text: str) -> list[str]:
 
 
 def question_to_text(q: dict) -> str:
-    """Combine question text and options A-D (excluding boilerplate option E)."""
-    opts = [v for k, v in sorted(q.get("options", {}).items()) if k != "E"]
-    return f"{q.get('question_text', '')} {' '.join(opts)}".strip()
+    """Return clean retrieval text without option-label/layout boilerplate."""
+    cached = q.get("search_text")
+    if isinstance(cached, str) and cached.strip():
+        return cached
+    return build_search_text(q)
 
 
 class BM25Index:

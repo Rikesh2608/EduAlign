@@ -147,11 +147,9 @@ if __name__ == "__main__":
     assert abs(ndcg_at_k([20, 40, 10], {20, 40}, k=5) - 1.0) < 1e-12
 
     project_root = Path(__file__).resolve().parent.parent.parent
-    questions = json.loads(
-        (project_root / "data" / "processed" / "tnpsc_2025_questions.json").read_text(
-            encoding="utf-8"
-        )
-    )
+    all_q_path = project_root / "data" / "processed" / "tnpsc_all_questions.json"
+    questions_path = all_q_path if all_q_path.exists() else (project_root / "data" / "processed" / "tnpsc_2025_questions.json")
+    questions = json.loads(questions_path.read_text(encoding="utf-8"))
     chunks = json.loads(
         (project_root / "data" / "processed" / "ncert_history_ch2_chunks.json").read_text(
             encoding="utf-8"

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from qdrant_client import QdrantClient, models
@@ -40,25 +41,66 @@ class DenseQdrantIndex:
         rebuild: bool = False,
         batch_size: int = 16,
     ) -> int:
-        """Embed questions and persist them in Qdrant unless already indexed."""
+        """Embed questions incrementally and persist them in Qdrant unless already synced."""
+        existing_vectors: dict[tuple[Any, Any, Any], tuple[str, list[float]]] = {}
         if not rebuild and self.client.collection_exists(self.collection_name):
-            existing = self.client.count(self.collection_name).count
-            if existing == len(questions):
-                return existing
+            offset = None
+            while True:
+                pts, next_offset = self.client.scroll(
+                    collection_name=self.collection_name,
+                    limit=512,
+                    offset=offset,
+                    with_vectors=True,
+                    with_payload=True,
+                )
+                for pt in pts:
+                    pl = pt.payload or {}
+                    key = (pl.get("exam_name"), pl.get("exam_year"), pl.get("question_number"))
+                    existing_vectors[key] = (question_to_text(pl), pt.vector)
+                if next_offset is None or not pts:
+                    break
+                offset = next_offset
+
+            if len(existing_vectors) == len(questions) and all(
+                existing_vectors.get(
+                    (q.get("exam_name"), q.get("exam_year"), q.get("question_number")),
+                    (None, None),
+                )[0]
+                == question_to_text(q)
+                for q in questions
+            ):
+                return len(questions)
 
         self._cache = None
+
+        to_encode_indices: list[int] = []
+        to_encode_texts: list[str] = []
+        final_vectors: list[list[float] | None] = [None] * len(questions)
+
+        for idx, q in enumerate(questions):
+            key = (q.get("exam_name"), q.get("exam_year"), q.get("question_number"))
+            q_txt = question_to_text(q)
+            cached = existing_vectors.get(key)
+            if not rebuild and cached is not None and cached[0] == q_txt and cached[1] is not None:
+                final_vectors[idx] = cached[1]
+            else:
+                to_encode_indices.append(idx)
+                to_encode_texts.append(q_txt)
+
+        if to_encode_texts:
+            new_vecs = model.encode(
+                to_encode_texts,
+                batch_size=batch_size,
+                normalize_embeddings=True,
+                show_progress_bar=True,
+            )
+            for pos, orig_idx in enumerate(to_encode_indices):
+                final_vectors[orig_idx] = new_vecs[pos].tolist()
 
         if self.client.collection_exists(self.collection_name):
             self.client.delete_collection(self.collection_name)
 
-        texts = [question_to_text(q) for q in questions]
-        vectors = model.encode(
-            texts,
-            batch_size=batch_size,
-            normalize_embeddings=True,
-            show_progress_bar=True,
-        )
-        vector_dim = vectors.shape[1]
+        vector_dim = len(final_vectors[0]) if final_vectors else 1024
 
         self.client.create_collection(
             collection_name=self.collection_name,
@@ -71,12 +113,16 @@ class DenseQdrantIndex:
         points = [
             models.PointStruct(
                 id=idx,
-                vector=vectors[idx].tolist(),
+                vector=final_vectors[idx],
                 payload=q,
             )
             for idx, q in enumerate(questions)
         ]
-        self.client.upsert(collection_name=self.collection_name, points=points)
+        for start in range(0, len(points), 500):
+            self.client.upsert(
+                collection_name=self.collection_name,
+                points=points[start : start + 500],
+            )
         return len(points)
 
     def warm_cache(self) -> int:

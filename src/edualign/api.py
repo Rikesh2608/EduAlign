@@ -66,7 +66,8 @@ class MapTextRequest(BaseModel):
 def create_production_container(project_root: Path | None = None) -> AppContainer:
     """Initialize SQL DB, Qdrant index, BGE-M3 model, and HybridRetriever."""
     root = project_root or Path(__file__).resolve().parent.parent.parent
-    questions_path = root / "data" / "processed" / "tnpsc_2025_questions.json"
+    all_path = root / "data" / "processed" / "tnpsc_all_questions.json"
+    questions_path = all_path if all_path.exists() else root / "data" / "processed" / "tnpsc_2025_questions.json"
     questions = json.loads(questions_path.read_text(encoding="utf-8"))
 
     engine = create_db_engine(project_root=root)
@@ -128,6 +129,8 @@ def _serialize_match(match: dict[str, Any]) -> dict[str, Any]:
             "subject": q["subject"],
             "question_number": q["question_number"],
             "question_text": q["question_text"],
+            "question_type": q.get("question_type", "mcq"),
+            "structured_stem": q.get("structured_stem"),
             "options": q.get("options", {}),
             "missing_options": q.get("missing_options", []),
             "source_pdf": q.get("source_pdf", ""),

@@ -1,0 +1,116 @@
+import unittest
+
+from src.edualign.bm25 import question_to_text
+from src.edualign.question_struct import enrich_question
+
+
+class TestQuestionStruct(unittest.TestCase):
+    def test_assertion_reason_strips_boilerplate_options_from_search_text(self):
+        q = {
+            "exam_name": "TNPSC Group I Prelims",
+            "exam_year": 2026,
+            "subject": "History",
+            "question_number": 14,
+            "question_text": (
+                "Reason and Assertion Type.\n"
+                "Assertion [A]:\tOn April 8, 1929 C.E. revolutionaries Bhagat Singh and\n"
+                "\t\t\tBatukeshwar Dutt threw bombs into the Central Legislative Assembly.\n"
+                "Reason [R]\tBhagat Singh and B.K. Dutt were against the passage of the Public Safety Bill.\n"
+                "[A] is true but [R] is false"
+            ),
+            "options": {
+                "A": "Both [A] and [R] are true and [R] is the correct explanation of [A]",
+                "B": "[A] is true but [R] is false",
+                "C": "[A] is false, [R] is true",
+                "D": "Both [A] and [R] are true, but [R] is not the correct explanation of [A]",
+                "E": "Answer not known",
+            },
+        }
+        enriched = enrich_question(q)
+        self.assertEqual(enriched["question_type"], "assertion_reason")
+        self.assertEqual(enriched["structured_stem"]["kind"], "assertion_reason")
+        self.assertIn("Bhagat Singh", enriched["structured_stem"]["assertion"])
+        self.assertIn("Public Safety Bill", enriched["structured_stem"]["reason"])
+        self.assertNotIn("[A] is true", enriched["structured_stem"]["reason"])
+
+        st = question_to_text(enriched)
+        self.assertIn("Bhagat Singh", st)
+        self.assertIn("Public Safety Bill", st)
+        self.assertNotIn("correct explanation", st)
+        self.assertNotIn("Answer not known", st)
+
+    def test_match_handles_wrapped_left_and_right_columns_and_excludes_codes(self):
+        q = {
+            "exam_name": "TNPSC Group I Prelims",
+            "exam_year": 2026,
+            "subject": "Polity",
+            "question_number": 125,
+            "question_text": (
+                "Match the following :\n"
+                "(a)Union of India Vs Naveen Jindal 1. Reservation in\n"
+                "promotion for\n"
+                "SC/ST's\n"
+                "b)Prakash Singh Vs Union of India 2. Women entry into\n"
+                "Sabarimala Temple\n"
+                "c) M. Nagaraj Vs Union of India    3. Right to fly the\n"
+                "National flag\n"
+                "(d) Indian Young Lawyers Assn. Vs    4. Police Reforms\n"
+                "State of Kerala\n"
+                "(a) (b) (c) (d)"
+            ),
+            "options": {
+                "A": "3 4 1 2",
+                "B": "2 4 1 3",
+                "C": "4 2 1 3",
+                "D": "1 4 3 2",
+                "E": "Answer not known",
+            },
+        }
+        enriched = enrich_question(q)
+        self.assertEqual(enriched["question_type"], "match")
+        rows = enriched["structured_stem"]["rows"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["left"], "(a) Union of India Vs Naveen Jindal")
+        self.assertEqual(rows[0]["right"], "1. Reservation in promotion for SC/ST's")
+        self.assertEqual(rows[3]["left"], "(d) Indian Young Lawyers Assn. Vs State of Kerala")
+        self.assertEqual(rows[3]["right"], "4. Police Reforms")
+
+        st = question_to_text(enriched)
+        self.assertIn("Naveen Jindal", st)
+        self.assertIn("Police Reforms", st)
+        self.assertNotIn("3 4 1 2", st)
+        self.assertNotIn("Answer not known", st)
+
+    def test_statement_excludes_index_options_and_keeps_domain_mcq_options(self):
+        stmt_q = {
+            "question_text": "Consider the statements:\n(i) Satyagraha emphasised truth.\n(ii) Rowlatt Act was passed in 1919.",
+            "options": {
+                "A": "(i) only",
+                "B": "(ii) only",
+                "C": "(i) and (ii)",
+                "D": "Neither (i) nor (ii)",
+                "E": "Answer not known",
+            },
+        }
+        e_stmt = enrich_question(stmt_q)
+        self.assertEqual(e_stmt["question_type"], "statement")
+        self.assertNotIn("only", question_to_text(e_stmt).lower())
+
+        mcq_q = {
+            "question_text": "Who started the Self-Respect Movement?",
+            "options": {
+                "A": "Periyar E.V. Ramasamy",
+                "B": "C.N. Annadurai",
+                "C": "K. Kamaraj",
+                "D": "Rajagopalachari",
+                "E": "Answer not known",
+            },
+        }
+        e_mcq = enrich_question(mcq_q)
+        self.assertEqual(e_mcq["question_type"], "mcq")
+        self.assertIn("Periyar E.V. Ramasamy", question_to_text(e_mcq))
+        self.assertNotIn("Answer not known", question_to_text(e_mcq))
+
+
+if __name__ == "__main__":
+    unittest.main()

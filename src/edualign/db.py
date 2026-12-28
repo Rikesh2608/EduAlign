@@ -3,10 +3,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, Float, Integer, String, Text, UniqueConstraint, create_engine, func, select
+from sqlalchemy import JSON, Float, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
+
+from src.edualign.question_struct import enrich_question
 
 DEFAULT_SQLITE_PATH = Path("data") / "edualign.db"
 
@@ -34,6 +36,9 @@ class ExamQuestion(Base):
     source_pdf: Mapped[str] = mapped_column(String(255), nullable=False)
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
     ocr_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    question_type: Mapped[str] = mapped_column(String(32), nullable=False, default="mcq", index=True)
+    structured_stem: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True, default=None)
+    search_text: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +53,8 @@ class ExamQuestion(Base):
             "source_pdf": self.source_pdf,
             "page_number": self.page_number,
             "ocr_confidence": self.ocr_confidence,
+            "question_type": self.question_type,
+            "structured_stem": self.structured_stem,
         }
 
 
@@ -76,8 +83,20 @@ def create_db_engine(db_url: str | None = None, project_root: Path | None = None
 
 
 def init_db(engine: Engine) -> sessionmaker[Session]:
-    """Create tables if missing and return a configured Session factory."""
+    """Create tables if missing, migrate new metadata columns, and return a Session factory."""
     Base.metadata.create_all(engine)
+    cols = {c["name"] for c in inspect(engine).get_columns("exam_questions")}
+    migrations = []
+    if "question_type" not in cols:
+        migrations.append("ALTER TABLE exam_questions ADD COLUMN question_type VARCHAR(32) NOT NULL DEFAULT 'mcq'")
+    if "structured_stem" not in cols:
+        migrations.append("ALTER TABLE exam_questions ADD COLUMN structured_stem JSON")
+    if "search_text" not in cols:
+        migrations.append("ALTER TABLE exam_questions ADD COLUMN search_text TEXT")
+    if migrations:
+        with engine.begin() as conn:
+            for ddl in migrations:
+                conn.execute(text(ddl))
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
@@ -95,16 +114,23 @@ def seed_exam_questions(session: Session, questions: list[dict[str, Any]]) -> in
 
     added = 0
     updated = 0
-    for q in questions:
+    for raw_q in questions:
+        q = raw_q if raw_q.get("search_text") and raw_q.get("question_type") else enrich_question(raw_q)
         key = question_key(q)
         existing = existing_rows.get(key)
         if existing is not None:
             new_opts = q.get("options", {})
             new_missing = q.get("missing_options", [])
+            new_qtype = q.get("question_type", "mcq")
+            new_struct = q.get("structured_stem")
+            new_search = q.get("search_text")
             if (
                 existing.question_text != q["question_text"]
                 or existing.options != new_opts
                 or existing.missing_options != new_missing
+                or existing.question_type != new_qtype
+                or existing.structured_stem != new_struct
+                or existing.search_text != new_search
             ):
                 existing.question_text = q["question_text"]
                 existing.options = new_opts
@@ -112,6 +138,9 @@ def seed_exam_questions(session: Session, questions: list[dict[str, Any]]) -> in
                 existing.subject = q["subject"]
                 existing.page_number = int(q.get("page_number", 0))
                 existing.ocr_confidence = q.get("ocr_confidence")
+                existing.question_type = new_qtype
+                existing.structured_stem = new_struct
+                existing.search_text = new_search
                 updated += 1
             continue
 
@@ -126,6 +155,9 @@ def seed_exam_questions(session: Session, questions: list[dict[str, Any]]) -> in
             source_pdf=q.get("source_pdf", ""),
             page_number=int(q.get("page_number", 0)),
             ocr_confidence=q.get("ocr_confidence"),
+            question_type=q.get("question_type", "mcq"),
+            structured_stem=q.get("structured_stem"),
+            search_text=q.get("search_text"),
         )
         existing_rows[key] = row
         session.add(row)

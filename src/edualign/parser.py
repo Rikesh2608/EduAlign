@@ -7,11 +7,59 @@ LABELS = "ABCDE"
 CORRUPT_LABEL_PREFIX_RE = re.compile(
     r"^(?:\([A-E]\)|[A-E]\)|\(?[A-E](?=\s|\d|\(|\[|[A-Z])|(?:VAT|LA\)|VA|He\)|ve\)))\s*"
 )
-OPTION_LIKE_LINE_RE = re.compile(r"^(?:\([ivx]+\)|[ivx]+\)|\d+|\([a-d]\)|[A-Za-z\"'])")
+OPTION_LIKE_LINE_RE = re.compile(r"^(?:\([ivx]+\)|[ivx]+\)|\(\d+\)|\d+|\([a-d]\)|[A-Za-z\"'])")
+_TABLE_GAP_LINE_RE = re.compile(
+    r"^(?:\(?[a-d]\)|\(\d+\)|\(?[ivx]+\)|[ivx]+\.|Column\b|List\b|Assertion\b|Reason\b|Statement\b|Conclusion\b|Assumption\b|Argument\b|Course\b|Text\b|Match\b)",
+    re.IGNORECASE,
+)
+_NON_BLANK_QUESTION_RE = re.compile(
+    r"\b(?:match|matched|matches|pair|paired|pairs|column\s*[a-z0-9]+|list\s*[i1-]+|matrix|cube|cubes|dice|figure|figures|diagram|venn)\b",
+    re.IGNORECASE,
+)
+_LEADING_BLANK_VERB_RE = re.compile(
+    r"^(?:is|was|are|were|has|have|had|can|could|will|would|shall|should|may|might|must|refers|means|consists|provides|deals|forms)\b"
+)
 
 
-def infer_subject(question_number):
+def _is_grid_or_code_line(line: str) -> bool:
+    """Detect numeric/letter puzzle rows (e.g. '4    6    7' or 'P O L    M A N T')."""
+    tokens = line.split()
+    if len(tokens) < 3:
+        return False
+    short_tokens = sum(1 for t in tokens if len(t) <= 3)
+    return short_tokens / len(tokens) >= 0.8
+
+
+def normalize_question_blanks(text: str) -> str:
+    """Turn OCR wide gaps inside prose sentences into visible '______' blanks while keeping table columns."""
+    allow_gap_blanks = not _NON_BLANK_QUESTION_RE.search(text)
+    out_lines: list[str] = []
+    for idx, raw_line in enumerate(text.splitlines()):
+        line = re.sub(r"_{3,}", "______", raw_line)
+        stripped = line.strip()
+        if (
+            allow_gap_blanks
+            and "    " in line
+            and not _TABLE_GAP_LINE_RE.match(stripped)
+            and not _is_grid_or_code_line(stripped)
+            and "→" not in line
+        ):
+            line = re.sub(r"(?<=\S) {4,}(?=\S)", " ______ ", line)
+        if idx == 0 and allow_gap_blanks and _LEADING_BLANK_VERB_RE.match(line.lstrip()):
+            line = "______ " + line.lstrip()
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def infer_subject(
+    question_number,
+    section_ranges: list[tuple[int, int, str]] | None = None,
+):
     """Map TNPSC question numbers to subject sections per booklet structure."""
+    if section_ranges:
+        for lo, hi, subj in section_ranges:
+            if lo <= question_number <= hi:
+                return subj
     return "General English" if question_number <= 100 else "General Studies / Aptitude"
 
 
@@ -28,7 +76,15 @@ def _looks_like_stacked_option(line: str) -> bool:
     return bool(OPTION_LIKE_LINE_RE.match(s))
 
 
-def _finalize_question(q, exam_name=None, exam_year=None, source_pdf=None):
+def _finalize_question(
+    q,
+    exam_name=None,
+    exam_year=None,
+    source_pdf=None,
+    expected_options: str = "ABCDE",
+    section_ranges: list[tuple[int, int, str]] | None = None,
+    detected_subject: str | None = None,
+):
     """Recover missing/tick-damaged options and attach exam metadata."""
     option_lines = q["option_lines"]
     q_lines = q["question_lines"]
@@ -72,18 +128,19 @@ def _finalize_question(q, exam_name=None, exam_year=None, source_pdf=None):
         option_lines["A"] = [_clean_option_slot(q_lines.pop())]
         recovered.append("A")
 
-    # 2. Recover missing B, C, or D wrapped under the previous consecutive option
-    for i in range(1, len(LABELS) - 1):
-        prev_opt, curr_opt, next_opt = LABELS[i - 1], LABELS[i], LABELS[i + 1]
+    # 2. Recover missing B, C, or D only when prev_opt has an exact 1-line + 1-line split
+    for i in range(1, len(expected_options) - (1 if "E" in expected_options else 0)):
+        prev_opt, curr_opt = expected_options[i - 1], expected_options[i]
+        next_opt = expected_options[i + 1] if i + 1 < len(expected_options) else None
         if (
             curr_opt not in option_lines
             and prev_opt in option_lines
-            and next_opt in option_lines
-            and len(option_lines[prev_opt]) >= 2
+            and (next_opt is None or next_opt in option_lines)
+            and len(option_lines[prev_opt]) == 2
         ):
-            moved = option_lines[prev_opt][1:]
+            moved = option_lines[prev_opt][1]
             option_lines[prev_opt] = [option_lines[prev_opt][0]]
-            option_lines[curr_opt] = [_clean_option_slot(" ".join(moved))]
+            option_lines[curr_opt] = [_clean_option_slot(moved)]
             recovered.append(curr_opt)
 
     if "E" in option_lines:
@@ -91,15 +148,20 @@ def _finalize_question(q, exam_name=None, exam_year=None, source_pdf=None):
         if re.search(r"answer\s*not\s*known", joined_e, re.IGNORECASE):
             option_lines["E"] = ["Answer not known"]
 
-    options = {k: " ".join(option_lines[k]).strip() for k in LABELS if k in option_lines}
-    missing = [k for k in LABELS if k not in options]
+    options = {
+        k: " ".join(option_lines[k]).strip()
+        for k in expected_options
+        if k in option_lines
+    }
+    missing = [k for k in expected_options if k not in options]
 
+    subject = detected_subject or infer_subject(q["question_number"], section_ranges)
     result = {
         "question_number": q["question_number"],
-        "question_text": "\n".join(q_lines),
+        "question_text": normalize_question_blanks("\n".join(q_lines)),
         "options": options,
         "missing_options": missing,
-        "subject": infer_subject(q["question_number"]),
+        "subject": subject,
         "page_number": q["page_number"],
         "ocr_confidence": q["ocr_confidence"],
     }
@@ -122,7 +184,11 @@ TAMIL_RESET_RE = re.compile(
     r"^(?:\d{1,3}(?:\.|\s{2,})\s*[A-Za-z\"'(]|\d{1,3}\.\s*\d+\s+[A-Za-z]|Passage\s*\()"
 )
 NON_EXAM_PAGE_RE = re.compile(
-    r"IMPORTANT INSTRUCTIONS|Question Booklet|SPACE FOR ROUGH WORK|TAMIL VERSION OF THE ABOVE",
+    r"IMPORTANT INSTRUCTIONS|Question Booklet|SPACE FOR ROUGH WORK|TAMIL VERSION OF THE ABOVE|ENGLISH VERSION OF THE ABOVE|SEAL\b.*\b202\d",
+    re.IGNORECASE | re.DOTALL,
+)
+FOOTER_LINE_RE = re.compile(
+    r"CCSE\d*(?:-\w+/\d{4})?|CCS\d[A-Z]*/\d{4}|\[Turn over",
     re.IGNORECASE,
 )
 OPTION_START_RE = re.compile(
@@ -140,7 +206,7 @@ def filter_english_exam_lines(lines):
     in_tamil_block = False
 
     for line in lines:
-        if re.search(r"CCSE\d|\[Turn over", line, re.IGNORECASE):
+        if FOOTER_LINE_RE.search(line):
             continue
 
         if in_tamil_block:
@@ -177,6 +243,9 @@ def parse_questions_from_pages(
     exam_name="TNPSC Group II / IIA",
     exam_year=2025,
     source_pdf="11_2025_GE_WITH_GS_GRP_II_IIA.pdf",
+    expected_options: str = "ABCDE",
+    section_ranges: list[tuple[int, int, str]] | None = None,
+    skip_q_below: int = 1,
 ):
     """Segment a multi-page OCR stream into structured question records with metadata."""
     questions = []
@@ -184,6 +253,7 @@ def parse_questions_from_pages(
     current_option = None
     max_q_seen = 0
     saw_questions_header = False
+    tamil_repeat_after_d = False
 
     for page_rec in page_records:
         raw_lines = page_rec.get("lines", [])
@@ -193,12 +263,19 @@ def parse_questions_from_pages(
         page_num = page_rec.get("pdf_page")
         page_conf = page_rec.get("avg_confidence")
 
+        if current_question is None and page_num is not None and page_num <= 2:
+            joined_raw = "\n".join(raw_lines)
+            has_q_header = bool(re.search(r"Questions\s*:?\s*\d+", joined_raw, re.IGNORECASE))
+            opt_count = sum(1 for ln in raw_lines if OPTION_START_RE.match(ln.strip()))
+            if not has_q_header and opt_count < 2:
+                continue
+
         for raw_line in filter_english_exam_lines(raw_lines):
             line = raw_line.strip()
             if not line:
                 continue
 
-            if max_q_seen == 0 and re.search(r"Questions\s*:\s*1-100", line, re.IGNORECASE):
+            if max_q_seen == 0 and re.search(r"Questions\s*:\s*\d+\s*-\s*\d+", line, re.IGNORECASE):
                 saw_questions_header = True
                 continue
 
@@ -213,14 +290,21 @@ def parse_questions_from_pages(
                 if nodot and int(nodot.group(1)) == max_q_seen + 1:
                     q_num = int(nodot.group(1))
                     q_body = nodot.group(2).strip()
-            elif saw_questions_header and current_question is None and not OPTION_START_RE.match(line):
+            elif (
+                saw_questions_header
+                and skip_q_below <= 1
+                and current_question is None
+                and not OPTION_START_RE.match(line)
+            ):
                 # Recover Q1 when OCR drops the leading '1.' right below Questions: 1-100 header
                 q_num = 1
                 q_body = line
 
             if q_num is not None:
-                is_valid_order = 1 <= q_num <= 200 and q_num > max_q_seen and (
-                    max_q_seen == 0 or q_num <= max_q_seen + 10
+                is_valid_order = (
+                    skip_q_below <= q_num <= 200
+                    and q_num > max_q_seen
+                    and (max_q_seen == 0 or q_num <= max_q_seen + 10)
                 )
                 ready_for_next = (
                     current_question is None
@@ -230,7 +314,12 @@ def parse_questions_from_pages(
                     if current_question is not None:
                         questions.append(
                             _finalize_question(
-                                current_question, exam_name, exam_year, source_pdf
+                                current_question,
+                                exam_name,
+                                exam_year,
+                                source_pdf,
+                                expected_options=expected_options,
+                                section_ranges=section_ranges,
                             )
                         )
                     max_q_seen = q_num
@@ -242,9 +331,10 @@ def parse_questions_from_pages(
                         "ocr_confidence": page_conf,
                     }
                     current_option = None
+                    tamil_repeat_after_d = False
                     continue
 
-            if current_question is None:
+            if current_question is None or tamil_repeat_after_d:
                 continue
 
             if current_option is not None or OPTION_START_RE.match(line):
@@ -255,7 +345,16 @@ def parse_questions_from_pages(
             for sub_line in sub_lines:
                 opt_match = OPTION_START_RE.match(sub_line)
                 if opt_match:
-                    current_option = next(g for g in opt_match.groups()[:4] if g)
+                    candidate_opt = next(g for g in opt_match.groups()[:4] if g)
+                    # In 4-option papers (2018-2019), a repeated (A) after (D) starts the Tamil block
+                    if (
+                        "E" not in expected_options
+                        and "D" in current_question["option_lines"]
+                        and candidate_opt == "A"
+                    ):
+                        tamil_repeat_after_d = True
+                        break
+                    current_option = candidate_opt
                     opt_text = opt_match.group(5).strip()
 
                     # Handle 2-column option row where right-side label (B or D) was occluded
@@ -285,7 +384,14 @@ def parse_questions_from_pages(
 
     if current_question is not None:
         questions.append(
-            _finalize_question(current_question, exam_name, exam_year, source_pdf)
+            _finalize_question(
+                current_question,
+                exam_name,
+                exam_year,
+                source_pdf,
+                expected_options=expected_options,
+                section_ranges=section_ranges,
+            )
         )
 
     return questions

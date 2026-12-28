@@ -78,10 +78,12 @@ def group_into_lines(result, wide_gap_px=100):
 
     return lines
 
-def create_ocr_engine():
+def create_ocr_engine(intra_op_threads: int = 8):
     ocr = RapidOCR(
         params={
-            "Global.max_side_len": 4000,
+            "Global.max_side_len": 2400,
+            "Global.use_cls": False,
+            "EngineConfig.onnxruntime.intra_op_num_threads": intra_op_threads,
             "Det.lang_type": LangDet.CH,
             "Det.ocr_version": OCRVersion.PPOCRV4,
             "Det.model_type": ModelType.MOBILE,
@@ -156,3 +158,7 @@ if __name__ == "__main__":
         start_idx=args.start_page - 1,
         end_idx=args.end_page - 1,
     )
+
+
+
+

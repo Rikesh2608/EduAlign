@@ -45,6 +45,373 @@ function HighlightedChunkText({ text, matchedWindow }) {
   );
 }
 
+function renderInlineBlanks(text, keyPrefix = "b") {
+  if (!text) return null;
+  const parts = String(text).split(/(_{3,})/g);
+  return parts.map((part, idx) =>
+    /^_{3,}$/.test(part) ? (
+      <span key={`${keyPrefix}-${idx}`} className="blank-slot" aria-label="blank">
+        ______
+      </span>
+    ) : (
+      part
+    )
+  );
+}
+
+const AR_LINE_RE = /^(?:Assertion\s*(?:\[[Aa]\]|\([Aa]\))?|Reason\s*(?:\[[Rr]\]|\([Rr]\))?)\s*[:\-–]?/;
+const AR_SPLIT_INLINE_RE = /(Assertion\s*(?:\[[Aa]\]|\([Aa]\))?\s*[:\-–]?|Reason\s*(?:\[[Rr]\]|\([Rr]\))?\s*[:\-–]?)/gi;
+const DANGLING_END_RE = /\b(?:in|of|for|to|and|or|the|a|an|with|by|from|into|on|at|vs\.?|per|as)$/i;
+const MATCH_CODE_FOOTER_RE = /^\(a\)\s*\(b\)\s*\(c\)\s*\(d\)(?:\s*\(e\))?$/i;
+const LEFT_ITEM_PREFIX_RE = /^(?:\(?[a-e]\)|[a-e]\s(?=[A-Z])|\(\d+\)|\([ivx]+\)|[ivx]+\s(?=[A-Z]))/i;
+
+function normalizeCleanSpaces(str) {
+  return String(str || "")
+    .replace(/\t+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function splitAssertionReasonBlocks(text) {
+  // Normalize tabs and check if the question contains both Assertion and Reason (or labeled Assertion [A] / Reason [R])
+  const hasAR =
+    /Assertion\s*(?:\[[Aa]\]|\([Aa]\)|:)/i.test(text) &&
+    /Reason\s*(?:\[[Rr]\]|\([Rr]\)|:)/i.test(text);
+  if (!hasAR) return null;
+
+  // Put Assertion [...] and Reason [...] onto explicit lines even if jammed on one line
+  const normalized = String(text)
+    .replace(/\t+/g, " ")
+    .replace(/\s*(Assertion\s*(?:\[[Aa]\]|\([Aa]\))?\s*[:\-–]?)/gi, "\n$1 ")
+    .replace(/\s*(Reason\s*(?:\[[Rr]\]|\([Rr]\))?\s*[:\-–]?)/gi, "\n$1 ");
+
+  const lines = normalized.split(/\r?\n/);
+  const intro = [];
+  const items = [];
+  let current = null;
+
+  for (const raw of lines) {
+    const trimmed = normalizeCleanSpaces(raw);
+    if (!trimmed) continue;
+
+    const aMatch = trimmed.match(/^Assertion\s*(?:\[[Aa]\]|\([Aa]\))?\s*[:\-–]?\s*(.*)$/i);
+    const rMatch = trimmed.match(/^Reason\s*(?:\[[Rr]\]|\([Rr]\))?\s*[:\-–]?\s*(.*)$/i);
+    if (aMatch) {
+      if (current) items.push(current);
+      current = { label: "Assertion [A]", parts: aMatch[1] ? [aMatch[1]] : [] };
+      continue;
+    }
+    if (rMatch) {
+      if (current) items.push(current);
+      current = { label: "Reason [R]", parts: rMatch[1] ? [rMatch[1]] : [] };
+      continue;
+    }
+
+    if (current) {
+      current.parts.push(trimmed);
+    } else {
+      intro.push(trimmed);
+    }
+  }
+  if (current) items.push(current);
+  if (items.length < 2) return null;
+
+  return {
+    intro,
+    items: items.map((it) => ({
+      label: it.label,
+      body: it.parts.join(" ").replace(/\s+/g, " ").trim(),
+    })),
+  };
+}
+
+function splitColumnLine(line, insideTable = false) {
+  const trimmed = line.replace(/\t+/g, "    ").trim();
+  if (!trimmed) return null;
+  if (AR_LINE_RE.test(trimmed) && /^(?:Assertion|Reason)\b/i.test(trimmed)) return null;
+  if (MATCH_CODE_FOOTER_RE.test(trimmed)) return null;
+
+  if (/\s{4,}/.test(trimmed)) {
+    const cols = trimmed.split(/\s{4,}/).map((c) => c.trim()).filter(Boolean);
+    if (cols.length >= 2) return cols;
+  }
+
+  // e.g. "(a) Minamata disease 1. Nitrate", "b)Prakash Singh ... 2. Women...", "(a) Ranthambore I. Assam"
+  const matchPair = trimmed.match(
+    /^(\(?[a-e]\)\s*[^\n]+?|[a-e]\s+[A-Z][^\n]+?|\(\d+\)\s*[^\n]+?|\(?[ivx]+\)\s*[^\n]+?)\s+((?:\d+|[IVX]+)\.\s*\S.*)$/
+  );
+  if (matchPair) {
+    return [matchPair[1].trim(), matchPair[2].trim()];
+  }
+
+  // Wrapped left continuation + right numbered item, e.g. "Women Act 3. 2001"
+  if (insideTable) {
+    const contPair = trimmed.match(/^(.+?)\s+((?:\d+|[IVX]+)\.\s*\S.*)$/);
+    if (contPair && !/^(?:\d+|[IVX]+)\./.test(contPair[1].trim())) {
+      return [contPair[1].trim(), contPair[2].trim()];
+    }
+    if (/\s{2,}/.test(trimmed)) {
+      const cols = trimmed.split(/\s{2,}/).map((c) => c.trim()).filter(Boolean);
+      if (cols.length >= 2) return cols;
+    }
+  }
+  return null;
+}
+
+function pickContinuationColumn(lastRow, prevTarget) {
+  const c0 = (lastRow.cols[0] || "").trim();
+  const c1 = (lastRow.cols[1] || "").trim();
+  const d0 = DANGLING_END_RE.test(c0) || /[,(-]$/.test(c0);
+  const d1 = DANGLING_END_RE.test(c1) || /[,(-]$/.test(c1);
+  if (d0 && !d1) return 0;
+  if (d1 && !d0) return 1;
+  if (/^(?:\d+|[IVX]+)\.\s*(?:\d{2,4}|\w+)$/.test(c1) && c1.length <= 16) return 0;
+  return prevTarget ?? 0;
+}
+
+function renderQuestionStem(text, structuredStem = null) {
+  if (structuredStem?.kind === "assertion_reason") {
+    return (
+      <div className="question-stem">
+        {structuredStem.intro && (
+          <p className="stem-paragraph">
+            {renderInlineBlanks(structuredStem.intro, "ar-intro")}
+          </p>
+        )}
+        <div className="ar-block">
+          <div className="ar-row">
+            <span className="ar-label">Assertion [A]</span>
+            <span className="ar-text">
+              {renderInlineBlanks(structuredStem.assertion, "ar-a")}
+            </span>
+          </div>
+          <div className="ar-row">
+            <span className="ar-label">Reason [R]</span>
+            <span className="ar-text">
+              {renderInlineBlanks(structuredStem.reason, "ar-r")}
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (structuredStem?.kind === "match" && Array.isArray(structuredStem.rows)) {
+    const headers = structuredStem.headers;
+    return (
+      <div className="question-stem">
+        {structuredStem.intro && (
+          <p className="stem-paragraph">
+            {renderInlineBlanks(structuredStem.intro, "m-intro")}
+          </p>
+        )}
+        <div className="stem-table">
+          {headers && headers.length >= 2 && (
+            <div
+              className="stem-row stem-row-header"
+              style={{ gridTemplateColumns: "minmax(0, 1.2fr) minmax(0, 1fr)" }}
+            >
+              {headers.slice(0, 2).map((h, hi) => (
+                <div key={hi} className="stem-cell">
+                  {h}
+                </div>
+              ))}
+            </div>
+          )}
+          {structuredStem.rows.map((row, ri) => (
+            <div
+              key={ri}
+              className="stem-row"
+              style={{ gridTemplateColumns: "minmax(0, 1.2fr) minmax(0, 1fr)" }}
+            >
+              <div className="stem-cell">
+                {renderInlineBlanks(row.left || "", `m-${ri}-l`)}
+              </div>
+              <div className="stem-cell">
+                {renderInlineBlanks(row.right || "", `m-${ri}-r`)}
+              </div>
+            </div>
+          ))}
+        </div>
+        {structuredStem.code_footer && (
+          <div className="match-code-bar">
+            <span>Code order:</span> {structuredStem.code_footer}
+          </div>
+        )}
+        {structuredStem.outro && (
+          <p className="stem-paragraph">
+            {renderInlineBlanks(structuredStem.outro, "m-outro")}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  if (!text) return null;
+
+  const ar = splitAssertionReasonBlocks(text);
+  if (ar) {
+    return (
+      <div className="question-stem">
+        {ar.intro.length > 0 && (
+          <p className="stem-paragraph">
+            {renderInlineBlanks(ar.intro.join(" "), "ar-intro")}
+          </p>
+        )}
+        <div className="ar-block">
+          {ar.items.map((item, idx) => (
+            <div key={idx} className="ar-row">
+              <span className="ar-label">{item.label}</span>
+              <span className="ar-text">{renderInlineBlanks(item.body, `ar-${idx}`)}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const lines = String(text).split(/\r?\n/);
+  const blocks = [];
+  let textBuf = [];
+  let tableBuf = [];
+  let lastAttachCol = 0;
+
+  const flushText = () => {
+    if (textBuf.length > 0) {
+      blocks.push({ kind: "text", lines: textBuf });
+      textBuf = [];
+    }
+  };
+  const flushTable = () => {
+    if (tableBuf.length >= 2) {
+      blocks.push({ kind: "table", rows: tableBuf.map(({ cols, isHeader }) => ({ cols, isHeader })) });
+    } else if (tableBuf.length === 1) {
+      textBuf.push(tableBuf[0].cols.filter(Boolean).join("    "));
+    }
+    tableBuf = [];
+    lastAttachCol = 0;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (MATCH_CODE_FOOTER_RE.test(trimmed)) {
+      flushTable();
+      flushText();
+      blocks.push({ kind: "match_footer", text: trimmed });
+      continue;
+    }
+
+    const cols = splitColumnLine(rawLine, tableBuf.length > 0);
+    if (cols) {
+      const prev = tableBuf[tableBuf.length - 1];
+      // Merge "Women Act  3. 2001" into pending row like "(c) National Commission for"
+      if (prev && prev.pendingRight && cols.length === 2 && !LEFT_ITEM_PREFIX_RE.test(cols[0])) {
+        prev.cols[0] = `${prev.cols[0]} ${cols[0]}`.trim();
+        prev.cols[1] = cols[1];
+        prev.pendingRight = false;
+        lastAttachCol = 0;
+        continue;
+      }
+
+      flushText();
+      const isHeader =
+        tableBuf.length === 0 &&
+        !/^(?:\(?[a-e]\)|[a-e]\s|\(\d+\)|\([ivx]+\)|\d+\.|[ivx]+\s)/i.test(cols[0]);
+      tableBuf.push({ cols, isHeader, pendingRight: false });
+      lastAttachCol = 0;
+      continue;
+    }
+
+    if (tableBuf.length > 0) {
+      const prev = tableBuf[tableBuf.length - 1];
+
+      // New left-column label whose right column wraps onto the next line (e.g. Q158)
+      if (
+        LEFT_ITEM_PREFIX_RE.test(trimmed) &&
+        tableBuf.every((r) => r.cols.length === 2)
+      ) {
+        tableBuf.push({ cols: [trimmed, ""], isHeader: false, pendingRight: true });
+        lastAttachCol = 0;
+        continue;
+      }
+
+      // Standalone right-column item for a pending or orphan row
+      if (/^(?:\d+|[IVX]+)\.\s+\S/.test(trimmed) && tableBuf.every((r) => r.cols.length === 2)) {
+        if (prev.pendingRight) {
+          prev.cols[1] = trimmed;
+          prev.pendingRight = false;
+        } else {
+          tableBuf.push({ cols: ["", trimmed], isHeader: false, pendingRight: false });
+        }
+        lastAttachCol = 1;
+        continue;
+      }
+
+      // Wrapped continuation line of previous row's left OR right column
+      if (
+        !/[?:]$/.test(trimmed) &&
+        trimmed.length <= 55 &&
+        prev.cols.length === 2
+      ) {
+        const colIdx = prev.pendingRight ? 0 : pickContinuationColumn(prev, lastAttachCol);
+        prev.cols[colIdx] = `${prev.cols[colIdx]} ${trimmed}`.trim();
+        lastAttachCol = colIdx;
+        continue;
+      }
+      flushTable();
+    }
+
+    textBuf.push(rawLine);
+  }
+  flushTable();
+  flushText();
+
+  return (
+    <div className="question-stem">
+      {blocks.map((blk, bi) => {
+        if (blk.kind === "text") {
+          return (
+            <p key={bi} className="stem-paragraph">
+              {renderInlineBlanks(blk.lines.join("\n"), `p-${bi}`)}
+            </p>
+          );
+        }
+        if (blk.kind === "match_footer") {
+          return (
+            <div key={bi} className="match-code-bar">
+              <span>Code order:</span> {blk.text}
+            </div>
+          );
+        }
+        const colCount = Math.max(...blk.rows.map((r) => r.cols.length));
+        const gridStyle =
+          colCount === 2
+            ? { gridTemplateColumns: "minmax(0, 1.2fr) minmax(0, 1fr)" }
+            : { gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))` };
+        return (
+          <div key={bi} className="stem-table">
+            {blk.rows.map((row, ri) => (
+              <div
+                key={ri}
+                className={`stem-row ${row.isHeader ? "stem-row-header" : ""}`}
+                style={gridStyle}
+              >
+                {Array.from({ length: colCount }).map((_, ci) => (
+                  <div key={ci} className="stem-cell">
+                    {renderInlineBlanks(row.cols[ci] || "", `t-${bi}-${ri}-${ci}`)}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function PdfActions({ sourcePdf, pageNumber }) {
   if (!sourcePdf) return null;
   return (
@@ -110,7 +477,7 @@ function QuestionMatchCard({ match, rank, isActive, onHover }) {
         </div>
       </div>
 
-      <p className="question-stem">{question.question_text}</p>
+      {renderQuestionStem(question.question_text, question.structured_stem)}
 
       {optionEntries.length > 0 && (
         <div className="options-grid">
@@ -742,7 +1109,7 @@ export default function App() {
                         <span className="badge">PDF p.{q.page_number}</span>
                       </div>
                     </div>
-                    <p className="question-stem">{q.question_text}</p>
+                    {renderQuestionStem(q.question_text, q.structured_stem)}
                     {optEntries.length > 0 && (
                       <div className="options-grid">
                         {optEntries.map(([label, optText]) => (
