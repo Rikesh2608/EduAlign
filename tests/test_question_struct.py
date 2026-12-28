@@ -111,6 +111,31 @@ class TestQuestionStruct(unittest.TestCase):
         self.assertIn("Periyar E.V. Ramasamy", question_to_text(e_mcq))
         self.assertNotIn("Answer not known", question_to_text(e_mcq))
 
+    def test_inline_numbered_pairs_become_match_table(self):
+        q = {
+            "question_text": (
+                "Choose the right matches in the following pairs : "
+                "(1) Commensalism - One population benefits but second one is neither benefited nor affected. "
+                "(2) Mutualism - Two populations living together but neither affects nor benefits. "
+                "(3) Amensalism - One population prey on another at all times. "
+                "(4) Competition - Populations are not affecting directly but fight for resources."
+            ),
+            "options": {
+                "A": "(2) and (3) are correct",
+                "B": "(1) and (3) are correct",
+                "C": "(1) and (4) are correct",
+                "D": "(3) and (4) are correct",
+                "E": "Answer not known",
+            },
+        }
+        enriched = enrich_question(q)
+        self.assertEqual(enriched["question_type"], "match")
+        rows = enriched["structured_stem"]["rows"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["left"], "(1) Commensalism")
+        self.assertIn("One population benefits", rows[0]["right"])
+        self.assertEqual(rows[3]["left"], "(4) Competition")
+
 
 if __name__ == "__main__":
     unittest.main()

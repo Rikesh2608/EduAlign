@@ -17,7 +17,7 @@ AR_LEAKED_OPT_RE = re.compile(
 
 MATCH_CODE_FOOTER_RE = re.compile(r"^\(a\)\s*\(b\)\s*\(c\)(?:\s*\(d\)?)?(?:\s*\(e\)?)?\.?$", re.IGNORECASE)
 MATCH_PROMPT_RE = re.compile(
-    r"\b(?:match|list\s*[-–]?\s*i\b|column\s*[-–]?\s*a\b|pairs?\s+is\s+correctly\s+matched|right\s+matches|wrong\s+matches|incorrect(?:ly)?\s+(?:matched|paired))",
+    r"\b(?:match|list\s*[-–]?\s*i\b|column\s*[-–]?\s*a\b|pairs?\s+is\s+(?:correctly|incorrectly)\s+(?:matched|paired)|incorrectly\s+paired|right\s+matches|wrong\s+matches|incorrect(?:ly)?\s+(?:matched|paired)|select\s+the\s+(?:correct|incorrect)\s+ones)",
     re.IGNORECASE,
 )
 LEFT_ITEM_PREFIX_RE = re.compile(
@@ -129,7 +129,7 @@ def parse_assertion_reason(text: str) -> dict[str, Any] | None:
     }
 
 
-def _split_match_columns(line: str, inside_table: bool = False) -> list[str] | None:
+def _split_match_columns(line: str, inside_table: bool = False, allow_dash_pair: bool = False) -> list[str] | None:
     expanded = line.replace("\t", "    ").strip()
     if not expanded or MATCH_CODE_FOOTER_RE.match(expanded):
         return None
@@ -147,6 +147,15 @@ def _split_match_columns(line: str, inside_table: bool = False) -> list[str] | N
     )
     if m_pair:
         return [m_pair.group(1).strip(), m_pair.group(2).strip()]
+
+    if allow_dash_pair:
+        m_dash_pair = re.match(
+            r"^((?:\(?[a-e]\)|\(\d+\)\.?|\(?[ivx]+\))\s*\S.+?)\s+[-–]\s+(\S.+)$",
+            expanded,
+            re.IGNORECASE,
+        )
+        if m_dash_pair:
+            return [m_dash_pair.group(1).strip(), m_dash_pair.group(2).strip()]
 
     # Split "(2) Some Organisation 1867" when right column is a bare year
     m_year = re.match(r"^(\(?[a-e]\)\s*\S.+|\(\d+\)\.?\s*\S.+|\(?[ivx]+\)\s*\S.+)\s+(\d{4}(?:\s*[-–]\s*\d{4})?)$", expanded, re.IGNORECASE)
@@ -179,18 +188,44 @@ def _pick_continuation_col(last_row: dict[str, Any], prev_target: int) -> int:
     return prev_target
 
 
+def _try_parse_column_major_match(text: str) -> dict[str, Any] | None:
+    """Handle flattened two-column Match where (a)..(d) all appear before 1..4."""
+    raw = _clean_spaces(text)
+    m = re.search(r"^(.*?)\s*(\(a\).*?\(d\)\s*.+?)\s+(1\.\s*.+)$", raw, re.IGNORECASE)
+    if not m or not MATCH_PROMPT_RE.search(m.group(1)):
+        return None
+    intro, left_blob, right_blob = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+    right_blob, footer = re.subn(r"\s*\(a\)\s*\(b\)\s*\(c\)(?:\s*\(d\))?(?:\s*\(e\))?\.?$", "", right_blob, flags=re.IGNORECASE)
+    lefts = [s.strip() for s in re.split(r"\s*(?=\([a-e]\)\s)", left_blob, flags=re.IGNORECASE) if s.strip()]
+    rights = [s.strip() for s in re.split(r"\s*(?=(?:1|2|3|4|5)\.\s)", right_blob) if s.strip()]
+    if len(lefts) >= 3 and len(lefts) == len(rights):
+        return {
+            "kind": "match",
+            "intro": intro,
+            "headers": None,
+            "rows": [{"left": l, "right": r} for l, r in zip(lefts, rights)],
+            "code_footer": "(a) (b) (c) (d)" if footer else "",
+            "outro": "",
+        }
+    return None
+
+
 def _expand_inline_match_lines(text: str) -> list[str]:
-    """Break single-line squished Match stems like '(a) ... 1. ... (b) ... 2. ...' into lines."""
+    """Break single-line squished Match/Pair stems into per-item lines."""
     raw = str(text)
-    if MATCH_PROMPT_RE.search(raw) and re.search(r"\(a\).*\(b\).*\(c\)", raw, re.IGNORECASE | re.DOTALL):
-        if raw.count("\n") <= 1:
-            raw = re.sub(r"\s+(List\s*[-–]?\s*I\b)", r"\n\1", raw, flags=re.IGNORECASE)
-            raw = re.sub(r"\s+(List\s*[-–]?\s*II\b)", r"    \1", raw, flags=re.IGNORECASE)
-            raw = re.sub(r"\s+(Column\s*[-–]?\s*[ABII]+\b)", r"    \1", raw, flags=re.IGNORECASE)
-            raw = re.sub(r"\s+(\([a-e]\)\s*(?!\(|\d))", r"\n\1", raw, flags=re.IGNORECASE)
-            raw = re.sub(r"\s+(\([a-e]\)\s*\([a-e]\))", r"\n\1", raw, flags=re.IGNORECASE)
-            # Re-attach trailing wrapped left text like "2. 1974 signed into law by ..." -> move phrase after year/word?
-            # Actually keep "(b) ... 2. 1974 ..." intact; _split_match_columns splits on 2. 1974!
+    has_seq = (
+        re.search(r"\(a\).*\(b\).*\(c\)", raw, re.IGNORECASE | re.DOTALL)
+        or re.search(r"\(1\).*\(2\).*\(3\)", raw, re.DOTALL)
+        or re.search(r"\(i\).*\(ii\).*\(iii\)", raw, re.IGNORECASE | re.DOTALL)
+    )
+    if MATCH_PROMPT_RE.search(raw) and has_seq and raw.count("\n") <= 1:
+        raw = re.sub(r"\s+(List\s*[-–]?\s*I\b)", r"\n\1", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"\s+(List\s*[-–]?\s*II\b)", r"    \1", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"\s+(Column\s*[-–]?\s*[ABII]+\b)", r"    \1", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"\s*(\([a-e]\)\s*(?!\(|\d))", r"\n\1", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"\s*(\((?:1|2|3|4|5)\)\s*)", r"\n\1", raw)
+        raw = re.sub(r"\s*(\((?:i|ii|iii|iv|v)\)\s*)", r"\n\1", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"\s+(\([a-e]\)\s*\([a-e]\))", r"\n\1", raw, flags=re.IGNORECASE)
     return [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
 
 
@@ -201,10 +236,15 @@ def parse_match_question(text: str) -> dict[str, Any] | None:
     if parse_assertion_reason(text) is not None:
         return None
 
+    col_major = _try_parse_column_major_match(text)
+    if col_major is not None:
+        return col_major
+
     lines = _expand_inline_match_lines(text)
     if len(lines) < 2:
         return None
 
+    allow_dash = bool(MATCH_PROMPT_RE.search(text)) or sum(1 for ln in lines if " - " in ln or " – " in ln) >= 3
     intro_lines: list[str] = []
     outro_lines: list[str] = []
     headers: list[str] | None = None
@@ -221,7 +261,7 @@ def parse_match_question(text: str) -> dict[str, Any] | None:
             code_footer = _clean_spaces(trimmed)
             continue
 
-        cols = _split_match_columns(raw, inside_table=started_table)
+        cols = _split_match_columns(raw, inside_table=started_table, allow_dash_pair=allow_dash)
         if cols:
             if len(cols) == 2 and rows and rows[-1].get("_pending_right") and not LEFT_ITEM_PREFIX_RE.match(cols[0]):
                 rows[-1]["left"] = _clean_spaces(f"{rows[-1]['left']} {cols[0]}")
@@ -416,6 +456,15 @@ def build_search_text(
 def format_canonical_question_text(structured_stem: dict[str, Any] | None, fallback_text: str) -> str:
     """Produce a cleanly aligned plain-text stem while preserving structured metadata separately."""
     if not structured_stem:
+        txt = str(fallback_text or "")
+        # Break squished single-line statements/items like "(1) ... (2) ... (3) ..." or "(i) ... (ii) ... (iii) ..."
+        if "\n" not in txt and (
+            re.search(r"\(1\).*\(2\).*\(3\)", txt)
+            or re.search(r"\(i\).*\(ii\).*\(iii\)", txt, re.IGNORECASE)
+        ):
+            txt = re.sub(r"\s*(\((?:1|2|3|4|5)\)\s*)", r"\n\1", txt)
+            txt = re.sub(r"\s*(\((?:i|ii|iii|iv|v)\)\s*)", r"\n\1", txt, flags=re.IGNORECASE)
+            return txt.strip()
         return fallback_text
     kind = structured_stem.get("kind")
     if kind == "assertion_reason":
