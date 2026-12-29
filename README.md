@@ -8,26 +8,24 @@ EduAlign maps textbook chapters, study notes, or scanned textbook pages/images t
 
 ## Architecture
 
-1. **Exam Paper Ingestion (`src/edualign/ocr.py`, `src/edualign/parser.py`, `src/edualign/eval_ocr.py`)**
+1. **Exam Paper Ingestion & Structuring (`src/edualign/ocr.py`, `src/edualign/parser.py`, `src/edualign/question_struct.py`, `src/edualign/eval_ocr.py`)**
    - Audits and OCR-extracts scanned bilingual exam PDFs using `PyMuPDF` (`150 DPI` grayscale) and `RapidOCR` (`ch_PP-OCRv4_det` + `en_PP-OCRv5_rec`) with sliding-window horizontal line reconstruction.
-   - Parses English exam questions cleanly from raw OCR JSONL (`199 / 200` questions extracted from TNPSC Group II/IIA 2025; `190 / 199` complete 5-option records after 2-column and tick-damaged option recovery).
+   - Parses and structures English exam questions cleanly (`3,500` questions indexed across `23` TNPSC exam PDFs: MCQ, match-the-following, assertion-reason, statement, chronology/order, and fill-in-the-blank), stripping boilerplate option noise from `search_text` and extracting checkable sub-items.
    - Evaluates OCR accuracy quantitatively (`CER` / `WER` via Levenshtein distance).
 
 2. **Textbook & Upload Processing (`src/edualign/textbook.py`, `src/edualign/chunker.py`)**
    - Handles both digital multi-column PDFs (reordering columns, filtering repeated running headers/footers, separating sidebars) and scanned PDFs / image uploads via `RapidOCR` fallback.
    - Splits content at sentence boundaries into overlapping ~220-word chunks (`40`-word overlap) with section-heading context (`58` chunks extracted from NCERT Class 10 History Ch. 2).
 
-3. **Hybrid Retrieval Engine (`src/edualign/bm25.py`, `src/edualign/dense.py`, `src/edualign/hybrid.py`, `src/edualign/verifier.py`, `src/edualign/reranker.py`)**
-   - **Lexical:** Okapi BM25 with stopword filtering and query-term deduplication.
-   - **Semantic:** `BAAI/bge-m3` (`1024`-d cosine vectors) persisted in local **Qdrant** (`data/qdrant/`).
-   - **Fusion & Filtering:** 0.5 full-chunk + 0.5 2-sentence-window **MaxSim + Convex Score Fusion** (`0.7 * dense + 0.3 * bm25`) for ranking + a calibrated **`0.40` relevance confidence gate** (`P@3 = 0.769`, `nDCG@5 = 0.876` unfiltered) to curb passing mentions and return exact matched sentence spans (`matched_window`).
-   - **Optional AI Verifier (`verifier.py`):** Toggleable Stage-2 judge powered by `gemini-3.5-flash-lite` (free tier via `GEMINI_API_KEY`) that classifies candidates as `core_match`, `partial_match`, or `irrelevant` with a 1-sentence reason.
-   - Evaluated Cross-Encoder reranking (`BAAI/bge-reranker-base`, `cross-encoder/ms-marco-MiniLM-L-6-v2`) in `reranker.py` / `scripts/compare_approaches.py` and kept disabled by default based on empirical accuracy and CPU latency benchmarks.
+3. **Two-Stage Hybrid Retrieval & Lazy Verification (`src/edualign/bm25.py`, `src/edualign/dense.py`, `src/edualign/hybrid.py`, `src/edualign/verifier.py`)**
+   - **Lexical & Semantic Stage 1:** Okapi BM25 (`0.3` weight) + `BAAI/bge-m3` (`1024`-d cosine vectors in local **Qdrant**, `0.7` weight) with batched convex score fusion, a calibrated **`0.40`** relevance gate, and matched sentence-span highlights (`matched_window`).
+   - **Lazy Active-Chunk Stage 2 Verification (`verifier.py`):** Verifies only the actively inspected chunk on click via **`gemini-decision-2`** (`v1beta/decisions`) with automatic **offline fallback** to a lightweight local Cross-Encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`) so filtering works with zero external API dependency.
+   - **Multi-Part Sub-Item Analysis:** Maps individual sub-items (`match` pairs, `order` events, `statement` items, `Assertion [A]` / `Reason [R]`) across loaded textbook chunks with anchor-entity gating for Match pairs.
 
-4. **Database, API & Web UI (`src/edualign/db.py`, `src/edualign/api.py`, `frontend/`)**
+4. **Database, Streaming API & Web UI (`src/edualign/db.py`, `src/edualign/api.py`, `frontend/`)**
    - **SQLAlchemy** relational storage (`data/edualign.db` SQLite by default; PostgreSQL-ready via `EDUALIGN_DATABASE_URL`) storing `exam_questions`.
-   - **FastAPI** stateless mapping & browse endpoints: `/health`, `/subjects`, `/questions`, `/map/text`, `/map/upload`.
-   - **React + Vite UI:** upload `.pdf`/`.png`/`.jpg` (with optional page range) or paste text, filter by subject and minimum relevance cutoff, inspect matched sentence highlights, and search the question bank.
+   - **FastAPI** endpoints: `/health`, `/subjects`, `/exams`, `/questions`, `/pdfs/{filename}`, `/inspect/pdf`, `/map/text`, `/map/upload`, `/map/text/stream`, `/map/upload/stream` (NDJSON incremental chunk streaming with bounded `10`-page windows), `/verify/chunk`, and `/analyze/subitems`.
+   - **React + Vite UI:** 10-page PDF windowing (`← Prev 10` / `Next 10 →`) with LRU browser session caching, **`By Chunk`** and **`By Question · Multi-Chunk`** evidence views, sub-item coverage table, skeleton loading animations, inline PDF page links, and a paginated Question Bank.
 
 ---
 
@@ -69,7 +67,7 @@ python -m src.edualign.dense
 
 ### 3. Run Tests & Benchmarks
 ```powershell
-python -m unittest tests/test_api.py -v
+python -m unittest discover -s tests -v
 python -m src.edualign.eval_retrieval
 ```
 

@@ -1,13 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  analyzeQuestionSubitems,
   fetchExams,
   fetchHealth,
   fetchQuestions,
   fetchSubjects,
   getPdfUrl,
+  inspectPdf,
   mapTextStream,
   mapUploadStream,
+  verifyChunk,
 } from "./api.js";
+
+const MAX_PAGE_WINDOW = 10;
+const MAX_CACHED_RANGES = 10;
 
 const SAMPLE_PASSAGE = {
   title: "3.1 The Salt March and the Civil Disobedience Movement",
@@ -428,7 +434,79 @@ function PdfActions({ sourcePdf, pageNumber }) {
   );
 }
 
-function QuestionMatchCard({ match, rank, isActive, onHover }) {
+function isMultipartQuestion(q) {
+  return ["match", "order", "statement", "assertion_reason"].includes(q?.question_type);
+}
+
+function SubitemCoverageBox({ items, loading, onJumpToChunk }) {
+  if (loading) {
+    return (
+      <div className="subitem-box">
+        <div className="verify-loading-header" style={{ fontSize: "0.84rem" }}>
+          <span className="spinner" aria-hidden="true" />
+          <span>Mapping individual sub-items across loaded textbook pages...</span>
+        </div>
+      </div>
+    );
+  }
+  if (!items || items.length === 0) return null;
+
+  const coveredCount = items.filter((it) => it.status === "covered").length;
+  const hasLongLabel = items.some((it) => String(it.label || "").length > 6);
+
+  return (
+    <div className="subitem-table">
+      <div className="subitem-table-head">
+        <span>Sub-item Coverage</span>
+        <span className="badge accent">
+          {coveredCount} / {items.length} covered
+        </span>
+      </div>
+      {items.map((item, idx) => (
+        <div
+          key={idx}
+          className={`subitem-table-row ${hasLongLabel ? "wide-label" : ""}`}
+        >
+          <div className="subitem-col-key">{item.label}</div>
+          <div className="subitem-col-body">
+            <div className="subitem-col-text">{item.text}</div>
+            {item.status !== "missing" && item.snippet && (
+              <div className="subitem-snippet">
+                {item.section ? `[${item.section}] ` : ""}
+                {item.snippet}
+              </div>
+            )}
+          </div>
+          <div className="subitem-col-status">
+            {item.status === "missing" ? (
+              <span className="status-chip muted">Not in pages</span>
+            ) : (
+              <button
+                type="button"
+                className={`status-chip ${item.status === "covered" ? "high" : "mid"}`}
+                onClick={() => onJumpToChunk && item.chunk_id && onJumpToChunk(item.chunk_id)}
+                title={onJumpToChunk ? "Open this textbook chunk" : undefined}
+              >
+                {item.status === "covered" ? "Covered" : "Possible"} · p.{item.page_start}
+                {item.page_end && item.page_end !== item.page_start ? `–${item.page_end}` : ""}
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function QuestionMatchCard({
+  match,
+  rank,
+  isActive,
+  onHover,
+  subitemsState = null,
+  onAnalyzeSubitems = null,
+  onJumpToChunk = null,
+}) {
   const { question, score, bm25_rank, dense_rank, matched_window, ai_verdict, ai_reason } = match;
   const scoreClass = score >= 0.6 ? "high" : score >= 0.45 ? "mid" : "";
   const optionEntries = Object.entries(question.options || {}).sort(([a], [b]) =>
@@ -440,6 +518,7 @@ function QuestionMatchCard({ match, rank, isActive, onHover }) {
       : ai_verdict === "partial_match"
         ? "Partial Match"
         : null;
+  const multipart = isMultipartQuestion(question);
 
   return (
     <article
@@ -452,22 +531,17 @@ function QuestionMatchCard({ match, rank, isActive, onHover }) {
           <span className="badge accent">
             #{rank} · Q{question.question_number}
           </span>
-          <span className={`badge ${scoreClass}`}>Score {score.toFixed(2)}</span>
           {verdictLabel && (
             <span className={`badge ${ai_verdict === "core_match" ? "high" : "mid"}`}>
               {verdictLabel}
             </span>
           )}
-          <span className="badge">
-            {question.exam_name} ({question.exam_year})
-          </span>
-          <span className="badge">{question.subject}</span>
-          <span className="badge">PDF p.{question.page_number}</span>
+          <span className={`badge ${scoreClass}`}>{Math.round(score * 100)}% match</span>
         </div>
-        <div className="match-badges">
-          <span className="badge">BM25 #{bm25_rank ?? "—"}</span>
-          <span className="badge">Dense #{dense_rank ?? "—"}</span>
-        </div>
+        <span className="match-meta-line">
+          {question.exam_name} ({question.exam_year}) · {question.subject} · PDF p.{question.page_number}
+          {bm25_rank || dense_rank ? ` · BM25 #${bm25_rank ?? "—"} / Dense #${dense_rank ?? "—"}` : ""}
+        </span>
       </div>
 
       {renderQuestionStem(question.question_text, question.structured_stem)}
@@ -496,11 +570,33 @@ function QuestionMatchCard({ match, rank, isActive, onHover }) {
 
       {ai_reason && (
         <div className="ai-reason-box">
-          <strong>Gemini alignment check:</strong> {ai_reason}
+          <strong>Alignment check:</strong> {ai_reason}
         </div>
       )}
 
-      <PdfActions sourcePdf={question.source_pdf} pageNumber={question.page_number} />
+      <div className="match-footer-actions">
+        <PdfActions sourcePdf={question.source_pdf} pageNumber={question.page_number} />
+        {multipart && onAnalyzeSubitems && !subitemsState && (
+          <button
+            type="button"
+            className="ghost-btn compact-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onAnalyzeSubitems(question);
+            }}
+          >
+            Check sub-items across pages
+          </button>
+        )}
+      </div>
+
+      {subitemsState && (
+        <SubitemCoverageBox
+          items={subitemsState.items}
+          loading={subitemsState.loading}
+          onJumpToChunk={onJumpToChunk}
+        />
+      )}
     </article>
   );
 }
@@ -515,22 +611,30 @@ export default function App() {
   // Mapping workspace state
   const [inputMode, setInputMode] = useState("upload");
   const [selectedFile, setSelectedFile] = useState(null);
-  const [startPage, setStartPage] = useState("");
-  const [endPage, setEndPage] = useState("");
+  const [pdfInfo, setPdfInfo] = useState({ totalPages: null, inspecting: false });
+  const [startPage, setStartPage] = useState("1");
+  const [endPage, setEndPage] = useState("10");
   const [textTitle, setTextTitle] = useState("");
   const [textBody, setTextBody] = useState("");
   const [subjectFilter, setSubjectFilter] = useState("");
   const [topK, setTopK] = useState(5);
   const [minScore, setMinScore] = useState(0.40);
-  const [aiVerify, setAiVerify] = useState(false);
+  const [verifyMode, setVerifyMode] = useState("auto");
   const [includePartial, setIncludePartial] = useState(true);
   const [geminiApiKey, setGeminiApiKey] = useState("");
+  const [verifyBusy, setVerifyBusy] = useState(false);
   const [mappingBusy, setMappingBusy] = useState(false);
   const [progress, setProgress] = useState({ percent: 0, message: "", completed: 0, total: 0 });
   const [mappingError, setMappingError] = useState("");
   const [mappedDoc, setMappedDoc] = useState(null);
-  const [activeChunkIdx, setActiveChunkIdx] = useState(0);
+  const [cacheHit, setCacheHit] = useState(false);
+  const [viewMode, setViewMode] = useState("chunk");
+  const [activeChunkIdx, setActiveChunkIdx] = useState(null);
+  const [activeQuestionKey, setActiveQuestionKey] = useState(null);
   const [hoveredMatchIdx, setHoveredMatchIdx] = useState(0);
+  const [subitemsByQKey, setSubitemsByQKey] = useState({});
+  const [questionVerifyBusy, setQuestionVerifyBusy] = useState(false);
+  const pageCacheRef = useRef(new Map());
 
   // Question bank browser state
   const [bankExam, setBankExam] = useState("");
@@ -546,9 +650,6 @@ export default function App() {
       .then((data) => {
         setHealth(data);
         setHealthError("");
-        if (data?.gemini_configured) {
-          setAiVerify(true);
-        }
       })
       .catch((err) => setHealthError(err.message));
 
@@ -620,65 +721,194 @@ export default function App() {
     return items;
   }
 
-  async function handleRunMapping(e) {
-    e.preventDefault();
+  async function handleFileSelect(file) {
+    setSelectedFile(file || null);
+    setMappedDoc(null);
     setMappingError("");
+    setCacheHit(false);
+    setActiveChunkIdx(null);
+    setActiveQuestionKey(null);
+    setHoveredMatchIdx(0);
+
+    if (!file) {
+      setPdfInfo({ totalPages: null, inspecting: false });
+      setStartPage("1");
+      setEndPage(String(MAX_PAGE_WINDOW));
+      return;
+    }
+
+    const isPdf = file.name.toLowerCase().endsWith(".pdf");
+    if (!isPdf) {
+      setPdfInfo({ totalPages: 1, inspecting: false });
+      setStartPage("1");
+      setEndPage("1");
+      return;
+    }
+
+    setStartPage("1");
+    setEndPage(String(MAX_PAGE_WINDOW));
+    setPdfInfo({ totalPages: null, inspecting: true });
+    try {
+      const info = await inspectPdf(file);
+      setPdfInfo({ totalPages: info.pdf_total_pages, inspecting: false });
+      setStartPage(String(info.default_start_page || 1));
+      setEndPage(String(info.default_end_page || Math.min(MAX_PAGE_WINDOW, info.pdf_total_pages)));
+    } catch {
+      setPdfInfo({ totalPages: null, inspecting: false });
+    }
+  }
+
+  function buildRangeCacheKey(file, startNum, endNum) {
+    return [
+      file.name,
+      file.size,
+      file.lastModified,
+      `${startNum}-${endNum}`,
+      `k=${topK}`,
+      `m=${minScore}`,
+      `s=${subjectFilter}`,
+    ].join("::");
+  }
+
+  async function runUploadRange(rawStart, rawEnd) {
+    if (!selectedFile) {
+      setMappingError("Please select a textbook PDF or scanned page image first.");
+      return;
+    }
+    const isPdf = selectedFile.name.toLowerCase().endsWith(".pdf");
+    const parsedStart = isPdf ? Number(String(rawStart).trim() || 1) : 1;
+    const totalLimit = pdfInfo.totalPages;
+    const defaultEnd = totalLimit
+      ? Math.min(totalLimit, parsedStart + MAX_PAGE_WINDOW - 1)
+      : parsedStart + MAX_PAGE_WINDOW - 1;
+    const parsedEnd = isPdf ? Number(String(rawEnd).trim() || defaultEnd) : 1;
+
+    if (!Number.isInteger(parsedStart) || !Number.isInteger(parsedEnd) || parsedStart < 1) {
+      setMappingError("Start and End page must be whole numbers starting from 1.");
+      return;
+    }
+    if (parsedEnd < parsedStart) {
+      setMappingError("End page must be greater than or equal to Start page.");
+      return;
+    }
+    if (isPdf && parsedEnd - parsedStart + 1 > MAX_PAGE_WINDOW) {
+      setMappingError(`Maximum ${MAX_PAGE_WINDOW} pages allowed per run. Please narrow the page range.`);
+      return;
+    }
+    if (totalLimit && parsedStart > totalLimit) {
+      setMappingError(`This PDF only has ${totalLimit} page${totalLimit === 1 ? "" : "s"}.`);
+      return;
+    }
+
+    const clampedEnd = totalLimit ? Math.min(totalLimit, parsedEnd) : parsedEnd;
+    setStartPage(String(parsedStart));
+    setEndPage(String(clampedEnd));
+    setMappingError("");
+
+    const cacheKey = buildRangeCacheKey(selectedFile, parsedStart, clampedEnd);
+    const cache = pageCacheRef.current;
+    if (cache.has(cacheKey)) {
+      const cached = cache.get(cacheKey);
+      // Refresh LRU position
+      cache.delete(cacheKey);
+      cache.set(cacheKey, cached);
+      setMappedDoc(cached);
+      setCacheHit(true);
+      setActiveChunkIdx(null);
+      setActiveQuestionKey(null);
+      setHoveredMatchIdx(0);
+      return;
+    }
+
+    setCacheHit(false);
+    setActiveChunkIdx(null);
+    setActiveQuestionKey(null);
+    setHoveredMatchIdx(0);
     setMappingBusy(true);
     setProgress({
       percent: 5,
-      message: inputMode === "upload" ? "Uploading file..." : "Preparing text...",
+      message: "Uploading page range...",
       completed: 0,
       total: 0,
     });
-    try {
-      let result;
-      if (inputMode === "upload") {
-        if (!selectedFile) {
-          throw new Error("Please select a textbook PDF or scanned page image first.");
-        }
-        result = await mapUploadStream({
-          file: selectedFile,
-          topK,
-          subject: subjectFilter,
-          minScore,
-          startPage,
-          endPage,
-          aiVerify,
-          includePartial,
-          geminiApiKey,
-          onProgress: (evt) =>
-            setProgress({
-              percent: evt.percent ?? 0,
-              message: evt.message ?? "",
-              completed: evt.completed ?? 0,
-              total: evt.total ?? 0,
-            }),
+    const streamCacheKey = cacheKey;
+    const handleStreamProgress = (evt) => {
+      setProgress({
+        percent: evt.percent ?? 0,
+        message: evt.message ?? "",
+        completed: evt.completed ?? 0,
+        total: evt.total ?? 0,
+      });
+      if (evt.stage === "chunked" && evt.chunks) {
+        setMappedDoc({
+          ...(evt.doc_meta || {}),
+          _cacheKey: streamCacheKey,
+          chunks: evt.chunks,
         });
-      } else {
-        if (textBody.trim().length < 5) {
-          throw new Error("Please enter at least a sentence of textbook text.");
-        }
-        result = await mapTextStream({
-          title: textTitle,
-          text: textBody,
-          topK,
-          subject: subjectFilter,
-          minScore,
-          aiVerify,
-          includePartial,
-          geminiApiKey,
-          onProgress: (evt) =>
-            setProgress({
-              percent: evt.percent ?? 0,
-              message: evt.message ?? "",
-              completed: evt.completed ?? 0,
-              total: evt.total ?? 0,
+      } else if (evt.stage === "matching" && evt.ready_chunks) {
+        const readyMap = new Map(evt.ready_chunks.map((c) => [c.chunk_id, c]));
+        setMappedDoc((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            chunks: prev.chunks.map((ch) => {
+              const incoming = readyMap.get(ch.chunk_id);
+              if (!incoming) return ch;
+              if (ch.verified_signature && ch.verified_signature !== "off") {
+                return { ...ch, stage1_ready: true };
+              }
+              return {
+                ...incoming,
+                stage1_ready: true,
+                raw_matches: incoming.matches,
+              };
             }),
+          };
         });
       }
-      setMappedDoc(result);
-      setActiveChunkIdx(0);
-      setHoveredMatchIdx(0);
+    };
+
+    try {
+      const result = await mapUploadStream({
+        file: selectedFile,
+        topK,
+        subject: subjectFilter,
+        minScore,
+        startPage: parsedStart,
+        endPage: clampedEnd,
+        aiVerify: false,
+        includePartial,
+        geminiApiKey: "",
+        onProgress: handleStreamProgress,
+      });
+      if (result?.pdf_total_pages) {
+        setPdfInfo({ totalPages: result.pdf_total_pages, inspecting: false });
+      }
+      if (result?.start_page) setStartPage(String(result.start_page));
+      if (result?.end_page) setEndPage(String(result.end_page));
+
+      const finalKey = buildRangeCacheKey(
+        selectedFile,
+        result?.start_page || parsedStart,
+        result?.end_page || clampedEnd
+      );
+      setMappedDoc((prev) => {
+        const prevById = new Map((prev?.chunks || []).map((c) => [c.chunk_id, c]));
+        const mergedChunks = (result.chunks || []).map((ch) => {
+          const existing = prevById.get(ch.chunk_id);
+          if (existing?.verified_signature) {
+            return { ...existing, stage1_ready: true };
+          }
+          return { ...ch, stage1_ready: true, raw_matches: ch.matches };
+        });
+        const taggedResult = { ...result, _cacheKey: finalKey, chunks: mergedChunks };
+        cache.set(finalKey, taggedResult);
+        while (cache.size > MAX_CACHED_RANGES) {
+          const oldestKey = cache.keys().next().value;
+          cache.delete(oldestKey);
+        }
+        return taggedResult;
+      });
     } catch (err) {
       setMappingError(err.message);
     } finally {
@@ -686,8 +916,382 @@ export default function App() {
     }
   }
 
-  const activeChunk = mappedDoc?.chunks?.[activeChunkIdx] || null;
-  const activeMatch = activeChunk?.matches?.[hoveredMatchIdx] || activeChunk?.matches?.[0] || null;
+  function handleShiftPageWindow(direction) {
+    const curStart = mappedDoc?.start_page || Number(startPage) || 1;
+    const curEnd = mappedDoc?.end_page || Number(endPage) || MAX_PAGE_WINDOW;
+    const total = mappedDoc?.pdf_total_pages || pdfInfo.totalPages;
+    if (direction < 0) {
+      const nextEnd = Math.max(1, curStart - 1);
+      const nextStart = Math.max(1, nextEnd - MAX_PAGE_WINDOW + 1);
+      runUploadRange(nextStart, nextEnd);
+    } else {
+      const nextStart = curEnd + 1;
+      if (total && nextStart > total) return;
+      const nextEnd = total
+        ? Math.min(total, nextStart + MAX_PAGE_WINDOW - 1)
+        : nextStart + MAX_PAGE_WINDOW - 1;
+      runUploadRange(nextStart, nextEnd);
+    }
+  }
+
+  async function handleRunMapping(e) {
+    e.preventDefault();
+    if (inputMode === "upload") {
+      await runUploadRange(startPage, endPage);
+      return;
+    }
+
+    setMappingError("");
+    setCacheHit(false);
+    setActiveChunkIdx(null);
+    setActiveQuestionKey(null);
+    setHoveredMatchIdx(0);
+    setSubitemsByQKey({});
+    setMappingBusy(true);
+    const textRunId = `text-${Date.now()}`;
+    setProgress({
+      percent: 5,
+      message: "Preparing text...",
+      completed: 0,
+      total: 0,
+    });
+    try {
+      if (textBody.trim().length < 5) {
+        throw new Error("Please enter at least a sentence of textbook text.");
+      }
+      const result = await mapTextStream({
+        title: textTitle,
+        text: textBody,
+        topK,
+        subject: subjectFilter,
+        minScore,
+        aiVerify: false,
+        includePartial,
+        geminiApiKey: "",
+        onProgress: (evt) => {
+          setProgress({
+            percent: evt.percent ?? 0,
+            message: evt.message ?? "",
+            completed: evt.completed ?? 0,
+            total: evt.total ?? 0,
+          });
+          if (evt.stage === "chunked" && evt.chunks) {
+            setMappedDoc({ ...(evt.doc_meta || {}), _runId: textRunId, chunks: evt.chunks });
+          } else if (evt.stage === "matching" && evt.ready_chunks) {
+            const readyMap = new Map(evt.ready_chunks.map((c) => [c.chunk_id, c]));
+            setMappedDoc((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    chunks: prev.chunks.map((ch) => {
+                      const incoming = readyMap.get(ch.chunk_id);
+                      if (!incoming) return ch;
+                      return ch.verified_signature
+                        ? { ...ch, stage1_ready: true }
+                        : { ...incoming, stage1_ready: true, raw_matches: incoming.matches };
+                    }),
+                  }
+                : prev
+            );
+          }
+        },
+      });
+      setMappedDoc((prev) => {
+        const prevById = new Map((prev?.chunks || []).map((c) => [c.chunk_id, c]));
+        return {
+          ...result,
+          _runId: textRunId,
+          chunks: (result.chunks || []).map((ch) => {
+            const existing = prevById.get(ch.chunk_id);
+            return existing?.verified_signature
+              ? { ...existing, stage1_ready: true }
+              : { ...ch, stage1_ready: true, raw_matches: ch.matches };
+          }),
+        };
+      });
+    } catch (err) {
+      setMappingError(err.message);
+    } finally {
+      setMappingBusy(false);
+    }
+  }
+
+  const activeChunk =
+    activeChunkIdx !== null ? mappedDoc?.chunks?.[activeChunkIdx] || null : null;
+  const desiredVerifySig =
+    verifyMode === "off"
+      ? "off"
+      : `${verifyMode}::${includePartial}::${verifyMode !== "offline" && geminiApiKey.trim() ? "k" : "nok"}`;
+
+  function getQuestionKey(q) {
+    return `${q?.exam_name || ""}::${q?.exam_year || ""}::${q?.question_number || ""}`;
+  }
+
+  function getDocScopeKey() {
+    if (!mappedDoc) return "";
+    return (
+      mappedDoc._cacheKey ||
+      mappedDoc._runId ||
+      `${mappedDoc.filename || ""}::${mappedDoc.start_page || 1}-${mappedDoc.end_page || 1}`
+    );
+  }
+
+  const groupedQuestions = useMemo(() => {
+    const chunks = mappedDoc?.chunks || [];
+    const byKey = new Map();
+
+    chunks.forEach((ch, chunkIdx) => {
+      if (ch.stage1_ready === false) return;
+      const verified = verifyMode === "off" || ch.verified_signature === desiredVerifySig;
+      const list = ch.matches || [];
+      list.forEach((m) => {
+        const q = m.question;
+        const qKey = getQuestionKey(q);
+        if (!byKey.has(qKey)) {
+          byKey.set(qKey, {
+            key: qKey,
+            question: q,
+            bestScore: m.score,
+            bestVerdict: m.ai_verdict || null,
+            evidences: [],
+          });
+        }
+        const group = byKey.get(qKey);
+        group.bestScore = Math.max(group.bestScore, m.score);
+        if (m.ai_verdict === "core_match") {
+          group.bestVerdict = "core_match";
+        } else if (m.ai_verdict === "partial_match" && group.bestVerdict !== "core_match") {
+          group.bestVerdict = "partial_match";
+        }
+        group.evidences.push({
+          chunk_id: ch.chunk_id,
+          chunkIdx,
+          section: ch.section,
+          page_start: ch.page_start,
+          page_end: ch.page_end,
+          text: ch.text,
+          score: m.score,
+          matched_window: m.matched_window,
+          ai_verdict: m.ai_verdict,
+          ai_reason: m.ai_reason,
+          verified,
+        });
+      });
+    });
+
+    const items = Array.from(byKey.values());
+    items.sort((a, b) => {
+      const rankV = (v) => (v === "core_match" ? 2 : v === "partial_match" ? 1 : 0);
+      if (b.evidences.length !== a.evidences.length) {
+        return b.evidences.length - a.evidences.length;
+      }
+      if (rankV(b.bestVerdict) !== rankV(a.bestVerdict)) {
+        return rankV(b.bestVerdict) - rankV(a.bestVerdict);
+      }
+      return b.bestScore - a.bestScore;
+    });
+    return items;
+  }, [mappedDoc, verifyMode, desiredVerifySig]);
+
+  const selectedGroupedQ =
+    viewMode === "question" && activeQuestionKey
+      ? groupedQuestions.find((g) => g.key === activeQuestionKey) || null
+      : null;
+
+  async function runSubitemAnalysis(question) {
+    if (!mappedDoc?.chunks?.length || !isMultipartQuestion(question)) return;
+    const readyChunks = mappedDoc.chunks.filter((ch) => ch.stage1_ready !== false);
+    if (readyChunks.length === 0) return;
+    const cacheId = `${getDocScopeKey()}::${getQuestionKey(question)}::n=${readyChunks.length}`;
+    if (subitemsByQKey[cacheId]?.items || subitemsByQKey[cacheId]?.loading) return;
+
+    setSubitemsByQKey((prev) => ({
+      ...prev,
+      [cacheId]: { loading: true, items: [] },
+    }));
+    try {
+      const res = await analyzeQuestionSubitems({ question, chunks: readyChunks });
+      setSubitemsByQKey((prev) => ({
+        ...prev,
+        [cacheId]: { loading: false, items: res.subitems || [] },
+      }));
+    } catch {
+      setSubitemsByQKey((prev) => ({
+        ...prev,
+        [cacheId]: { loading: false, items: [] },
+      }));
+    }
+  }
+
+  function jumpToChunkById(chunkId) {
+    const idx = (mappedDoc?.chunks || []).findIndex((c) => c.chunk_id === chunkId);
+    if (idx >= 0) {
+      setViewMode("chunk");
+      setActiveChunkIdx(idx);
+      setHoveredMatchIdx(0);
+    }
+  }
+
+  async function verifyAllChunksForQuestion(group) {
+    if (!group || verifyMode === "off" || !mappedDoc) return;
+    const unverifiedIdxs = group.evidences
+      .filter((ev) => !ev.verified)
+      .map((ev) => ev.chunkIdx);
+    if (unverifiedIdxs.length === 0) return;
+
+    setQuestionVerifyBusy(true);
+    try {
+      for (const idx of unverifiedIdxs) {
+        const ch = mappedDoc.chunks[idx];
+        if (!ch) continue;
+        const rawMatches = ch.raw_matches ?? ch.matches ?? [];
+        if (rawMatches.length === 0) continue;
+        const res = await verifyChunk({
+          section: ch.section || "",
+          chunkText: ch.text,
+          matches: rawMatches,
+          mode: verifyMode,
+          includePartial,
+          geminiApiKey,
+        });
+        setMappedDoc((prev) => {
+          if (!prev) return prev;
+          const nextChunks = prev.chunks.map((c) =>
+            c.chunk_id === ch.chunk_id
+              ? {
+                  ...c,
+                  raw_matches: c.raw_matches ?? rawMatches,
+                  matches: res.matches ?? rawMatches,
+                  ai_provider: res.provider || verifyMode,
+                  ai_warning: res.warning || null,
+                  verified_signature: desiredVerifySig,
+                  inspected: true,
+                }
+              : c
+          );
+          const updatedDoc = { ...prev, chunks: nextChunks };
+          if (prev._cacheKey && pageCacheRef.current.has(prev._cacheKey)) {
+            pageCacheRef.current.set(prev._cacheKey, updatedDoc);
+          }
+          return updatedDoc;
+        });
+      }
+    } finally {
+      setQuestionVerifyBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (viewMode === "question" && selectedGroupedQ && isMultipartQuestion(selectedGroupedQ.question)) {
+      runSubitemAnalysis(selectedGroupedQ.question);
+    }
+  }, [viewMode, activeQuestionKey, mappedDoc?.chunks?.length]);
+  const activeRawMatches = activeChunk
+    ? activeChunk.raw_matches ?? activeChunk.matches ?? []
+    : [];
+  const isWaitingForStage1 = Boolean(activeChunk && activeChunk.stage1_ready === false);
+  const needsVerification = Boolean(
+    activeChunk &&
+      !isWaitingForStage1 &&
+      verifyMode !== "off" &&
+      activeRawMatches.length > 0 &&
+      activeChunk.verified_signature !== desiredVerifySig
+  );
+  const isVerifyingActiveChunk = isWaitingForStage1 || verifyBusy || needsVerification;
+  const activeMatch =
+    !isVerifyingActiveChunk && activeChunk
+      ? activeChunk.matches?.[hoveredMatchIdx] || activeChunk.matches?.[0] || null
+      : null;
+
+  useEffect(() => {
+    if (!mappedDoc || !activeChunk || activeChunk.stage1_ready === false) return;
+    const rawMatches = activeChunk.raw_matches ?? activeChunk.matches ?? [];
+    const desiredSig = desiredVerifySig;
+
+    if (activeChunk.verified_signature === desiredSig && (verifyMode !== "off" || activeChunk.inspected)) {
+      return;
+    }
+
+    const updateChunkInDoc = (chunkId, updater) => {
+      setMappedDoc((prev) => {
+        if (!prev) return prev;
+        const nextChunks = prev.chunks.map((ch) => (ch.chunk_id === chunkId ? updater(ch) : ch));
+        const updatedDoc = { ...prev, chunks: nextChunks };
+        if (prev._cacheKey && pageCacheRef.current.has(prev._cacheKey)) {
+          pageCacheRef.current.set(prev._cacheKey, updatedDoc);
+        }
+        return updatedDoc;
+      });
+    };
+
+    if (verifyMode === "off") {
+      updateChunkInDoc(activeChunk.chunk_id, (ch) => ({
+        ...ch,
+        matches: ch.raw_matches ?? ch.matches,
+        ai_provider: "stage1",
+        ai_warning: null,
+        verified_signature: "off",
+        inspected: true,
+      }));
+      setVerifyBusy(false);
+      return;
+    }
+
+    if (rawMatches.length === 0) {
+      updateChunkInDoc(activeChunk.chunk_id, (ch) => ({
+        ...ch,
+        raw_matches: ch.raw_matches ?? [],
+        ai_provider: "none",
+        ai_warning: null,
+        verified_signature: desiredSig,
+        inspected: true,
+      }));
+      setVerifyBusy(false);
+      return;
+    }
+
+    let cancelled = false;
+    setVerifyBusy(true);
+    verifyChunk({
+      section: activeChunk.section || "",
+      chunkText: activeChunk.text,
+      matches: rawMatches,
+      mode: verifyMode,
+      includePartial,
+      geminiApiKey,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        updateChunkInDoc(activeChunk.chunk_id, (ch) => ({
+          ...ch,
+          raw_matches: ch.raw_matches ?? rawMatches,
+          matches: res.matches ?? rawMatches,
+          ai_provider: res.provider || verifyMode,
+          ai_warning: res.warning || null,
+          verified_signature: desiredSig,
+          inspected: true,
+        }));
+        setHoveredMatchIdx(0);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        updateChunkInDoc(activeChunk.chunk_id, (ch) => ({
+          ...ch,
+          raw_matches: ch.raw_matches ?? rawMatches,
+          ai_provider: "stage1",
+          ai_warning: `Verification error (${err.message}); showing Stage-1 matches.`,
+          verified_signature: desiredSig,
+          inspected: true,
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) setVerifyBusy(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [mappedDoc, activeChunkIdx, verifyMode, includePartial, geminiApiKey]);
 
   return (
     <div className="app-shell">
@@ -763,12 +1367,26 @@ export default function App() {
                     Choose a textbook PDF or scanned page image (.pdf, .png, .jpg)
                   </div>
                   <div className="muted-note">
-                    Tip: For large textbook PDFs on CPU, optionally specify a small page range below.
+                    {selectedFile && selectedFile.name.toLowerCase().endsWith(".pdf") ? (
+                      pdfInfo.inspecting ? (
+                        "Reading PDF page count..."
+                      ) : pdfInfo.totalPages ? (
+                        <>
+                          Detected <strong>{pdfInfo.totalPages}</strong> page
+                          {pdfInfo.totalPages === 1 ? "" : "s"} · Max {MAX_PAGE_WINDOW} pages per run
+                          (visited ranges are cached in this tab).
+                        </>
+                      ) : (
+                        `Max ${MAX_PAGE_WINDOW} pages per run (defaults to pages 1–${MAX_PAGE_WINDOW}).`
+                      )
+                    ) : (
+                      `Max ${MAX_PAGE_WINDOW} pages per run (defaults to pages 1–${MAX_PAGE_WINDOW}; visited ranges are cached in this tab).`
+                    )}
                   </div>
                   <input
                     type="file"
                     accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff"
-                    onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+                    onChange={(e) => handleFileSelect(e.target.files?.[0] || null)}
                   />
                 </div>
               ) : (
@@ -828,24 +1446,26 @@ export default function App() {
                   </select>
                 </div>
 
-                {inputMode === "upload" && (
+                {inputMode === "upload" && (!selectedFile || selectedFile.name.toLowerCase().endsWith(".pdf")) && (
                   <>
                     <div className="field">
-                      <label>Start Page (optional)</label>
+                      <label>Start Page</label>
                       <input
                         type="number"
                         min={1}
-                        placeholder="All"
+                        max={pdfInfo.totalPages || undefined}
+                        placeholder="1"
                         value={startPage}
                         onChange={(e) => setStartPage(e.target.value)}
                       />
                     </div>
                     <div className="field">
-                      <label>End Page (optional)</label>
+                      <label>End Page (max 10 pages)</label>
                       <input
                         type="number"
                         min={1}
-                        placeholder="All"
+                        max={pdfInfo.totalPages || undefined}
+                        placeholder="10"
                         value={endPage}
                         onChange={(e) => setEndPage(e.target.value)}
                       />
@@ -855,47 +1475,37 @@ export default function App() {
               </div>
 
               <div className="ai-panel">
-                <label className="ai-toggle">
-                  <input
-                    type="checkbox"
-                    checked={aiVerify}
-                    onChange={(e) => setAiVerify(e.target.checked)}
-                  />
-                  <span>AI Verify with Gemini Decision 2 (filters passing-mention false positives)</span>
-                </label>
+                <div className="ai-panel-group">
+                  <span className="ai-panel-label">Verification</span>
+                  <select
+                    className="compact-select"
+                    value={verifyMode}
+                    onChange={(e) => setVerifyMode(e.target.value)}
+                  >
+                    <option value="auto">Auto (Gemini Decision 2 + Offline Fallback)</option>
+                    <option value="offline">Offline Only (Local Cross-Encoder · Zero API)</option>
+                    <option value="off">Off (Stage-1 Retrieval Only)</option>
+                  </select>
+                </div>
 
-                {aiVerify && (
+                {verifyMode !== "off" && (
                   <>
                     <select
+                      className="compact-select"
                       value={includePartial ? "partial" : "core"}
                       onChange={(e) => setIncludePartial(e.target.value === "partial")}
-                      style={{
-                        border: "1px solid var(--border)",
-                        borderRadius: "7px",
-                        padding: "0.35rem 0.6rem",
-                        font: "inherit",
-                        fontSize: "0.84rem",
-                      }}
                     >
                       <option value="partial">Keep Core + Partial Matches</option>
                       <option value="core">Core Matches Only (Strict)</option>
                     </select>
 
-                    {!health?.gemini_configured && (
+                    {verifyMode === "auto" && !health?.gemini_configured && (
                       <input
+                        className="compact-input"
                         type="password"
-                        placeholder="Paste Gemini API Key (or set GEMINI_API_KEY in .env)"
+                        placeholder="Optional Gemini API Key (leave blank for offline Cross-Encoder)"
                         value={geminiApiKey}
                         onChange={(e) => setGeminiApiKey(e.target.value)}
-                        style={{
-                          minWidth: "280px",
-                          flex: "1",
-                          border: "1px solid var(--border)",
-                          borderRadius: "7px",
-                          padding: "0.38rem 0.65rem",
-                          font: "inherit",
-                          fontSize: "0.84rem",
-                        }}
                       />
                     )}
                   </>
@@ -910,7 +1520,11 @@ export default function App() {
                   <span className="muted-note">
                     Showing <strong>{mappedDoc.filename}</strong> ({mappedDoc.num_chunks} chunk
                     {mappedDoc.num_chunks === 1 ? "" : "s"}, {mappedDoc.total_pages} page
-                    {mappedDoc.total_pages === 1 ? "" : "s"})
+                    {mappedDoc.total_pages === 1 ? "" : "s"}
+                    {mappedDoc.file_type === "pdf" && mappedDoc.pdf_total_pages
+                      ? ` · p.${mappedDoc.start_page}–${mappedDoc.end_page} of ${mappedDoc.pdf_total_pages}`
+                      : ""}
+                    )
                   </span>
                 )}
               </div>
@@ -939,6 +1553,57 @@ export default function App() {
             </form>
 
             {mappedDoc && (
+              <div className="results-toolbar">
+                <div className="segmented" role="tablist" aria-label="Result grouping">
+                  <button
+                    type="button"
+                    className={viewMode === "chunk" ? "active" : ""}
+                    onClick={() => setViewMode("chunk")}
+                  >
+                    By Chunk ({mappedDoc.chunks.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={viewMode === "question" ? "active" : ""}
+                    onClick={() => setViewMode("question")}
+                  >
+                    By Question · Multi-Chunk ({groupedQuestions.length})
+                  </button>
+                </div>
+
+                {mappedDoc.file_type === "pdf" && (
+                  <div className="page-nav-inline">
+                    <button
+                      type="button"
+                      className="ghost-btn compact-btn"
+                      disabled={mappingBusy || (mappedDoc.start_page || 1) <= 1}
+                      onClick={() => handleShiftPageWindow(-MAX_PAGE_WINDOW)}
+                    >
+                      ← Prev {MAX_PAGE_WINDOW}
+                    </button>
+                    <span className="page-window-info">
+                      Pages <strong>{mappedDoc.start_page}–{mappedDoc.end_page}</strong>
+                      {mappedDoc.pdf_total_pages ? ` / ${mappedDoc.pdf_total_pages}` : ""}
+                      {cacheHit && <span className="badge high">Cached</span>}
+                    </span>
+                    <button
+                      type="button"
+                      className="ghost-btn compact-btn"
+                      disabled={
+                        mappingBusy ||
+                        (Boolean(mappedDoc.pdf_total_pages) &&
+                          (mappedDoc.end_page || 0) >= mappedDoc.pdf_total_pages)
+                      }
+                      onClick={() => handleShiftPageWindow(MAX_PAGE_WINDOW)}
+                    >
+                      Next {MAX_PAGE_WINDOW} →
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {mappedDoc && viewMode === "chunk" && (
               <section className="workspace-split">
                 <div>
                   <div className="pane-header">
@@ -957,19 +1622,36 @@ export default function App() {
                             setHoveredMatchIdx(0);
                           }}
                         >
-                          <div className="chunk-meta">
-                            <span className="badge accent">{chunk.section || "Section"}</span>
-                            <span className="badge">
-                              p.{chunk.page_start}
-                              {chunk.page_end !== chunk.page_start ? `–${chunk.page_end}` : ""}
-                            </span>
-                            <span className="badge">{chunk.word_count}w</span>
-                            <span
-                              className={`badge ${chunk.matches?.length > 0 ? "high" : ""}`}
-                            >
-                              {chunk.matches?.length || 0} match
-                              {chunk.matches?.length === 1 ? "" : "es"}
-                            </span>
+                          <div className="chunk-meta-bar">
+                            <div className="chunk-meta-left">
+                              <span className="chunk-section-title">{chunk.section || "Section"}</span>
+                              <span className="chunk-submeta">
+                                p.{chunk.page_start}
+                                {chunk.page_end !== chunk.page_start ? `–${chunk.page_end}` : ""} ·{" "}
+                                {chunk.word_count}w
+                              </span>
+                            </div>
+                            {chunk.stage1_ready === false ? (
+                              <span className="badge mid">Scanning...</span>
+                            ) : verifyMode !== "off" ? (
+                              chunk.verified_signature === desiredVerifySig ? (
+                                <span
+                                  className={`badge ${chunk.matches?.length > 0 ? "high" : ""}`}
+                                >
+                                  {chunk.matches?.length || 0} match
+                                  {chunk.matches?.length === 1 ? "" : "es"}
+                                </span>
+                              ) : (
+                                <span className="badge">Click to verify</span>
+                              )
+                            ) : chunk.inspected ? (
+                              <span className={`badge ${chunk.matches?.length > 0 ? "high" : ""}`}>
+                                {chunk.matches?.length || 0} match
+                                {chunk.matches?.length === 1 ? "" : "es"}
+                              </span>
+                            ) : (
+                              <span className="badge">Inspect</span>
+                            )}
                           </div>
                           <HighlightedChunkText
                             text={chunk.text}
@@ -984,37 +1666,308 @@ export default function App() {
                 <div>
                   <div className="pane-header">
                     <h2>
-                      Matched Past Questions (
-                      {activeChunk ? activeChunk.matches.length : 0})
+                      Matched Past Questions
+                      {activeChunk && !isVerifyingActiveChunk
+                        ? ` (${activeChunk.matches.length})`
+                        : ""}
                     </h2>
                     <span className="muted-note">
-                      Hover or click a question to highlight its textbook span
+                      {!activeChunk
+                        ? "Select a chunk on the left"
+                        : isWaitingForStage1
+                        ? "Finding candidate questions..."
+                        : isVerifyingActiveChunk
+                        ? verifyMode === "offline"
+                          ? "Verifying offline..."
+                          : "Verifying with Gemini..."
+                        : activeChunk.ai_provider === "gemini-decision-2"
+                        ? "Verified by Gemini Decision 2"
+                        : activeChunk.ai_provider === "offline-cross-encoder"
+                        ? "Verified offline (Local Cross-Encoder)"
+                        : "Hover or click a question to highlight its textbook span"}
                     </span>
                   </div>
                   <div className="matches-stack">
-                    {activeChunk?.ai_warning && (
-                      <div className="error-banner" style={{ marginTop: 0 }}>
-                        {activeChunk.ai_warning}
+                    {!activeChunk ? (
+                      <div className="card">
+                        <p className="muted-note" style={{ margin: 0 }}>
+                          Click any textbook chunk on the left to inspect and verify its matching
+                          exam questions.
+                        </p>
                       </div>
+                    ) : isVerifyingActiveChunk ? (
+                      <div className="verify-loading-card" role="status" aria-live="polite">
+                        <div className="verify-loading-header">
+                          <span className="spinner" aria-hidden="true" />
+                          <span>
+                            {isWaitingForStage1
+                              ? "Scanning this chunk against exam questions..."
+                              : verifyMode === "offline"
+                              ? "Verifying candidate matches locally with Cross-Encoder..."
+                              : "Checking candidate matches with Gemini Decision 2..."}
+                          </span>
+                        </div>
+                        <div className="skeleton-list">
+                          <div className="skeleton-item" />
+                          <div className="skeleton-item" />
+                          <div className="skeleton-item short" />
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {activeChunk.ai_warning && (
+                          <div className="error-banner" style={{ marginTop: 0 }}>
+                            {activeChunk.ai_warning}
+                          </div>
+                        )}
+                        {activeChunk.raw_matches &&
+                          activeChunk.raw_matches.length > activeChunk.matches.length && (
+                            <div className="muted-note">
+                              Filtered out{" "}
+                              {activeChunk.raw_matches.length - activeChunk.matches.length}{" "}
+                              weak/unrelated Stage-1 hit
+                              {activeChunk.raw_matches.length - activeChunk.matches.length === 1
+                                ? ""
+                                : "s"}
+                              .
+                            </div>
+                          )}
+                        {activeChunk.matches?.length > 0 ? (
+                          activeChunk.matches.map((match, mIdx) => {
+                            const readyN = (mappedDoc.chunks || []).filter(
+                              (c) => c.stage1_ready !== false
+                            ).length;
+                            const sKey = `${getDocScopeKey()}::${getQuestionKey(match.question)}::n=${readyN}`;
+                            return (
+                              <QuestionMatchCard
+                                key={`${activeChunk.chunk_id}-${match.question.question_number}`}
+                                match={match}
+                                rank={mIdx + 1}
+                                isActive={mIdx === hoveredMatchIdx}
+                                onHover={() => setHoveredMatchIdx(mIdx)}
+                                subitemsState={subitemsByQKey[sKey] || null}
+                                onAnalyzeSubitems={runSubitemAnalysis}
+                                onJumpToChunk={jumpToChunkById}
+                              />
+                            );
+                          })
+                        ) : (
+                          <div className="card">
+                            <p className="muted-note" style={{ margin: 0 }}>
+                              No closely related past exam questions met the minimum relevance
+                              threshold ({minScore.toFixed(2)}) for this section. Lower{" "}
+                              <strong>Min Relevance Cutoff</strong> above to view weaker overlaps.
+                            </p>
+                          </div>
+                        )}
+                      </>
                     )}
-                    {activeChunk?.matches?.length > 0 ? (
-                      activeChunk.matches.map((match, mIdx) => (
-                        <QuestionMatchCard
-                          key={`${activeChunk.chunk_id}-${match.question.question_number}`}
-                          match={match}
-                          rank={mIdx + 1}
-                          isActive={mIdx === hoveredMatchIdx}
-                          onHover={() => setHoveredMatchIdx(mIdx)}
-                        />
-                      ))
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {mappedDoc && viewMode === "question" && (
+              <section className="workspace-split">
+                <div>
+                  <div className="pane-header">
+                    <h2>Matched Questions ({groupedQuestions.length})</h2>
+                    <span className="muted-note">Multi-chunk questions listed first</span>
+                  </div>
+                  <div className="chunk-list">
+                    {groupedQuestions.length > 0 ? (
+                      groupedQuestions.map((grp) => {
+                        const isSel = grp.key === activeQuestionKey;
+                        const pageList = Array.from(
+                          new Set(grp.evidences.map((e) => `p.${e.page_start}`))
+                        ).join(", ");
+                        return (
+                          <div
+                            key={grp.key}
+                            className={`chunk-card ${isSel ? "selected" : ""}`}
+                            onClick={() => setActiveQuestionKey(grp.key)}
+                          >
+                            <div className="chunk-meta-bar">
+                              <div className="chunk-meta-left">
+                                <span className="badge accent">
+                                  Q{grp.question.question_number}
+                                </span>
+                                <span
+                                  className={`badge ${grp.evidences.length > 1 ? "high" : ""}`}
+                                >
+                                  {grp.evidences.length} chunk
+                                  {grp.evidences.length === 1 ? "" : "s"} ({pageList})
+                                </span>
+                                {grp.bestVerdict && (
+                                  <span
+                                    className={`badge ${
+                                      grp.bestVerdict === "core_match" ? "high" : "mid"
+                                    }`}
+                                  >
+                                    {grp.bestVerdict === "core_match" ? "Core" : "Partial"}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="chunk-submeta">{grp.question.subject}</span>
+                            </div>
+                            <p className="chunk-body chunk-preview-clamp">
+                              {grp.question.question_text}
+                            </p>
+                          </div>
+                        );
+                      })
                     ) : (
                       <div className="card">
                         <p className="muted-note" style={{ margin: 0 }}>
-                          No closely related past exam questions met the minimum relevance
-                          threshold ({minScore.toFixed(2)}) for this section. Lower{" "}
-                          <strong>Min Relevance Cutoff</strong> above to view weaker overlaps.
+                          {mappingBusy
+                            ? "Waiting for chunks to finish Stage-1 matching..."
+                            : "No matched questions found above the relevance cutoff."}
                         </p>
                       </div>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="pane-header">
+                    <h2>
+                      {selectedGroupedQ
+                        ? `Q${selectedGroupedQ.question.question_number} · Evidence Across Chunks (${selectedGroupedQ.evidences.length})`
+                        : "Question & Multi-Chunk Evidence"}
+                    </h2>
+                    {selectedGroupedQ &&
+                      verifyMode !== "off" &&
+                      selectedGroupedQ.evidences.some((ev) => !ev.verified) && (
+                        <button
+                          type="button"
+                          className="ghost-btn compact-btn"
+                          disabled={questionVerifyBusy}
+                          onClick={() => verifyAllChunksForQuestion(selectedGroupedQ)}
+                        >
+                          {questionVerifyBusy
+                            ? "Verifying chunks..."
+                            : "Verify Linked Chunks"}
+                        </button>
+                      )}
+                  </div>
+                  <div className="matches-stack">
+                    {!selectedGroupedQ ? (
+                      <div className="card">
+                        <p className="muted-note" style={{ margin: 0 }}>
+                          Click any question on the left to inspect all textbook chunks across the
+                          loaded pages that contribute evidence for it.
+                        </p>
+                      </div>
+                    ) : (
+                      <>
+                        <article className="match-card highlighted">
+                          <div className="match-head">
+                            <div className="match-badges">
+                              <span className="badge accent">
+                                Q{selectedGroupedQ.question.question_number}
+                              </span>
+                              {selectedGroupedQ.bestVerdict && (
+                                <span
+                                  className={`badge ${
+                                    selectedGroupedQ.bestVerdict === "core_match" ? "high" : "mid"
+                                  }`}
+                                >
+                                  {selectedGroupedQ.bestVerdict === "core_match"
+                                    ? "Core Match"
+                                    : "Partial Match"}
+                                </span>
+                              )}
+                            </div>
+                            <span className="match-meta-line">
+                              {selectedGroupedQ.question.exam_name} (
+                              {selectedGroupedQ.question.exam_year}) ·{" "}
+                              {selectedGroupedQ.question.subject} · PDF p.
+                              {selectedGroupedQ.question.page_number}
+                            </span>
+                          </div>
+                          {renderQuestionStem(
+                            selectedGroupedQ.question.question_text,
+                            selectedGroupedQ.question.structured_stem
+                          )}
+                          {Object.keys(selectedGroupedQ.question.options || {}).length > 0 && (
+                            <div className="options-grid">
+                              {Object.entries(selectedGroupedQ.question.options)
+                                .sort(([a], [b]) => a.localeCompare(b))
+                                .map(([label, optText]) => (
+                                  <div key={label}>
+                                    <strong>({label})</strong> {optText}
+                                  </div>
+                                ))}
+                            </div>
+                          )}
+                          <PdfActions
+                            sourcePdf={selectedGroupedQ.question.source_pdf}
+                            pageNumber={selectedGroupedQ.question.page_number}
+                          />
+                        </article>
+
+                        {isMultipartQuestion(selectedGroupedQ.question) && (() => {
+                          const readyN = (mappedDoc.chunks || []).filter(
+                            (c) => c.stage1_ready !== false
+                          ).length;
+                          const sKey = `${getDocScopeKey()}::${selectedGroupedQ.key}::n=${readyN}`;
+                          const st = subitemsByQKey[sKey];
+                          return (
+                            <SubitemCoverageBox
+                              items={st?.items}
+                              loading={Boolean(st?.loading)}
+                              onJumpToChunk={jumpToChunkById}
+                            />
+                          );
+                        })()}
+
+                        {selectedGroupedQ.evidences.map((ev) => (
+                          <div key={ev.chunk_id} className="card">
+                            <div
+                              className="chunk-meta"
+                              style={{ justifyContent: "space-between", alignItems: "center" }}
+                            >
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
+                                <span className="badge accent">{ev.section || "Section"}</span>
+                                <span className="badge">
+                                  p.{ev.page_start}
+                                  {ev.page_end !== ev.page_start ? `–${ev.page_end}` : ""}
+                                </span>
+                                <span className="badge">Score {ev.score.toFixed(2)}</span>
+                                {ev.ai_verdict ? (
+                                  <span
+                                    className={`badge ${
+                                      ev.ai_verdict === "core_match" ? "high" : "mid"
+                                    }`}
+                                  >
+                                    {ev.ai_verdict === "core_match"
+                                      ? "Core Match"
+                                      : "Partial Match"}
+                                  </span>
+                                ) : (
+                                  <span className="badge">
+                                    {ev.verified ? "Stage-1" : "Unverified Stage-1"}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                className="ghost-btn compact-btn"
+                                onClick={() => jumpToChunkById(ev.chunk_id)}
+                              >
+                                Open chunk
+                              </button>
+                            </div>
+                            <HighlightedChunkText
+                              text={ev.text}
+                              matchedWindow={ev.matched_window}
+                            />
+                            {ev.ai_reason && (
+                              <div className="ai-reason-box">{ev.ai_reason}</div>
+                            )}
+                          </div>
+                        ))}
+                      </>
                     )}
                   </div>
                 </div>

@@ -504,3 +504,59 @@ def enrich_question(q: dict[str, Any]) -> dict[str, Any]:
     out["question_text"] = format_canonical_question_text(structured, raw_text)
     out["search_text"] = build_search_text(out, question_type=qtype, structured_stem=structured)
     return out
+
+
+_SUBITEM_SPLIT_RE = re.compile(
+    r"(?:^|\n|\s)(\((?:\d+|[ivx]{1,4}|[a-d])\))\s*",
+    re.IGNORECASE,
+)
+
+
+def extract_question_subitems(q: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract individual checkable sub-items for multi-part questions (match/order/statement/AR)."""
+    text = str(q.get("question_text", ""))
+    structured = q.get("structured_stem") or parse_assertion_reason(text) or parse_match_question(text)
+    qtype = q.get("question_type") or classify_question(q, structured_stem=structured)
+
+    if qtype == "assertion_reason" and structured:
+        items = []
+        if structured.get("assertion"):
+            items.append({"label": "Assertion [A]", "text": _clean_spaces(structured["assertion"])})
+        if structured.get("reason"):
+            items.append({"label": "Reason [R]", "text": _clean_spaces(structured["reason"])})
+        return items if len(items) >= 2 else []
+
+    if qtype == "match" and structured and structured.get("rows"):
+        items = []
+        for idx, row in enumerate(structured["rows"]):
+            raw_left = str(row.get("left") or "").strip()
+            raw_right = str(row.get("right") or "").strip()
+            prefix_m = re.match(r"^(\([a-e\d]+\)|[a-e]\)|[ivx]{1,4}\.)", raw_left, re.IGNORECASE)
+            label = prefix_m.group(1) if prefix_m else f"Pair {idx + 1}"
+            clean_left = _strip_list_marker(raw_left)
+            clean_right = _strip_list_marker(raw_right)
+            combined = (
+                _clean_spaces(f"{clean_left} — {clean_right}")
+                if clean_left and clean_right
+                else _clean_spaces(clean_left or clean_right)
+            )
+            if combined:
+                entry = {"label": label, "text": combined}
+                if clean_left:
+                    entry["anchor"] = clean_left
+                items.append(entry)
+        if len(items) >= 2:
+            return items
+
+    if qtype in {"order", "statement", "match"}:
+        parts = _SUBITEM_SPLIT_RE.split(text)
+        items = []
+        for i in range(1, len(parts) - 1, 2):
+            marker = parts[i].strip()
+            body = _clean_spaces(parts[i + 1].split("\n")[0] if "\n" in parts[i + 1] else parts[i + 1])
+            if body and not BOILERPLATE_INDEX_OPT_RE.match(body):
+                items.append({"label": marker, "text": body})
+        if len(items) >= 2:
+            return items
+
+    return []

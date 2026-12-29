@@ -1,16 +1,26 @@
 import json
+import math
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from dotenv import load_dotenv
+
+from src.edualign.question_struct import extract_question_subitems
 
 load_dotenv()
 
 DEFAULT_GEMINI_MODEL = os.getenv("EDUALIGN_GEMINI_MODEL", "gemini-3.5-flash-lite")
 DEFAULT_DECISION_MODEL = os.getenv("EDUALIGN_DECISION_MODEL", "gemini-decision-2")
+DEFAULT_OFFLINE_VERIFIER_MODEL = os.getenv(
+    "EDUALIGN_OFFLINE_VERIFIER_MODEL",
+    "cross-encoder/ms-marco-MiniLM-L-6-v2",
+)
+OFFLINE_CORE_THRESHOLD = 0.50
+OFFLINE_PARTIAL_THRESHOLD = 0.15
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
@@ -205,24 +215,51 @@ def _apply_judgments(
 
 _DECISION_CRITERIA = {
     VERDICT_CORE: (
-        "The excerpt teaches, explains, or directly names or states the exact core event, topic, "
-        "concept, claim, or fact tested by the question (including a short heading, 1-sentence claim, "
-        "or verbatim phrase matching the question's main subject)."
+        "The excerpt contains direct, substantive, answer-supporting information about the central "
+        "concept or claim being tested. It provides sufficient factual information to answer the "
+        "question or establish the correct answer. Merely mentioning the same topic, person, "
+        "organization, event, or concept is insufficient. For multi-part questions, CORE generally "
+        "requires sufficient evidence covering the major components of the question."
     ),
     VERDICT_PARTIAL: (
-        "The excerpt teaches, states, or directly names at least one substantive sub-claim or item "
-        "in a multi-part question (e.g., Assertion [A], Reason [R], or one item in a Match or "
-        "chronology list), even if other parts are outside this excerpt."
+        "The excerpt contains specific, meaningful factual evidence that helps answer at least one "
+        "identifiable component of a multi-part question, even if it cannot establish the complete "
+        "answer. The evidence may support or contradict a specific statement, establish one "
+        "matching pair, provide one relevant date, or explain one required concept. Merely "
+        "mentioning an entity or discussing a related historical event without establishing a "
+        "relevant factual relationship does not qualify."
     ),
     VERDICT_IRRELEVANT: (
-        "Unrelated topic, different event or person, generic incidental mention of a broad category "
-        "(like a logic puzzle merely listing a sport or word), or a hypothetical passing mention."
+        "The excerpt does not contain meaningful factual evidence that helps answer the question "
+        "or any of its identifiable components. This includes passages that share the same broad "
+        "topic, historical period, person, organization, political party, location, or terminology "
+        "but do not establish a relevant fact or relationship. A passage that discusses an "
+        "associated event without providing evidence for the specific claims being tested is also "
+        "irrelevant."
     ),
 }
 
 
 def _is_decision_model(model_name: str) -> bool:
     return str(model_name or "").strip().lower().startswith("gemini-decision")
+
+
+def _format_question_for_judge(q: dict[str, Any], include_number: bool = True) -> str:
+    """Format a question cleanly, omitting noisy boilerplate options on complex types."""
+    qtype = q.get("question_type", "mcq")
+    prefix = (
+        f"Question #{q['question_number']} [{q.get('subject', '')}]: "
+        if include_number
+        else ""
+    )
+    if qtype in {"assertion_reason", "match", "statement", "order"}:
+        return f"{prefix}{q['question_text']}".strip()
+    opts = " | ".join(
+        f"({k}) {v}"
+        for k, v in sorted((q.get("options") or {}).items())
+        if k != "E"
+    )
+    return f"{prefix}{q['question_text']}\nOptions: {opts}".strip() if opts else f"{prefix}{q['question_text']}".strip()
 
 
 def _build_decision_payload(
@@ -233,21 +270,11 @@ def _build_decision_payload(
 ) -> dict[str, Any]:
     questions: dict[str, dict[str, Any]] = {}
     for idx, m in enumerate(matches):
-        q = m["question"]
-        qtype = q.get("question_type", "mcq")
-        if qtype in {"assertion_reason", "match", "statement", "order"}:
-            q_body = f"Question #{q['question_number']} [{q.get('subject', '')}]: {q['question_text']}"
-        else:
-            opts = " | ".join(
-                f"({k}) {v}"
-                for k, v in sorted((q.get("options") or {}).items())
-                if k != "E"
-            )
-            q_body = f"Question #{q['question_number']} [{q.get('subject', '')}]: {q['question_text']}\nOptions: {opts}"
+        q_body = _format_question_for_judge(m["question"], include_number=True)
         questions[f"q_{idx}"] = {
             "type": "choice",
             "instructions": (
-                "Evaluate how well the textbook excerpt matches this exam question:\n"
+                "Evaluate how useful the textbook excerpt is as evidence for answering this examination question:\n"
                 f"{q_body}"
             ),
             "criteria": _DECISION_CRITERIA,
@@ -490,4 +517,282 @@ def verify_chunks_batch_with_gemini(
     for group in batch_outputs:
         for cid, kept, warn in group:
             results[cid] = (kept, warn)
+    return results
+
+
+def load_offline_verifier(
+    model_name: str = DEFAULT_OFFLINE_VERIFIER_MODEL,
+    max_length: int = 512,
+):
+    """Load the lightweight local CrossEncoder used for offline chunk verification."""
+    from sentence_transformers import CrossEncoder
+
+    try:
+        return CrossEncoder(model_name, max_length=max_length, local_files_only=True)
+    except Exception:
+        return CrossEncoder(model_name, max_length=max_length)
+
+
+def _sigmoid(logit: float) -> float:
+    if logit >= 0:
+        z = math.exp(-logit)
+        return 1.0 / (1.0 + z)
+    z = math.exp(logit)
+    return z / (1.0 + z)
+
+
+def verify_chunk_matches_offline(
+    section: str,
+    chunk_text: str,
+    matches: list[dict[str, Any]],
+    reranker: Any,
+    include_partial: bool = True,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Filter one chunk's Stage-1 matches locally using a lightweight CrossEncoder."""
+    if not matches:
+        return [], None
+    if reranker is None:
+        return matches, "Offline cross-encoder unavailable; showing Stage-1 matches."
+
+    passage = f"{section}: {chunk_text}".strip(": ").strip()
+    pairs = [(passage, _format_question_for_judge(m["question"], include_number=False)) for m in matches]
+    try:
+        raw_scores = reranker.predict(pairs, batch_size=min(16, len(pairs)), show_progress_bar=False)
+    except Exception as exc:
+        return matches, f"Offline cross-encoder failed ({exc}); showing Stage-1 matches."
+
+    verified: list[dict[str, Any]] = []
+    for match, logit in zip(matches, raw_scores):
+        prob = _sigmoid(float(logit))
+        if prob >= OFFLINE_CORE_THRESHOLD:
+            verdict = VERDICT_CORE
+            label = "Core match"
+        elif prob >= OFFLINE_PARTIAL_THRESHOLD:
+            if not include_partial:
+                continue
+            verdict = VERDICT_PARTIAL
+            label = "Partial match"
+        else:
+            continue
+
+        verified.append(
+            {
+                **match,
+                "ai_verdict": verdict,
+                "ai_reason": f"Offline Cross-Encoder: {label} ({prob:.0%} confidence)",
+            }
+        )
+    return verified, None
+
+
+def verify_chunk_with_fallback(
+    section: str,
+    chunk_text: str,
+    matches: list[dict[str, Any]],
+    mode: str = "auto",
+    api_key: str | None = None,
+    model_name: str = DEFAULT_DECISION_MODEL,
+    include_partial: bool = True,
+    reranker_getter: Callable[[], Any] | None = None,
+    http_post=None,
+) -> tuple[list[dict[str, Any]], str, str | None]:
+    """Verify one chunk lazily with Gemini Decision 2 and/or offline CrossEncoder fallback.
+
+    Returns (verified_matches, provider_used, warning_or_none).
+    """
+    if not matches:
+        return [], "none", None
+
+    norm_mode = (mode or "auto").strip().lower()
+    if norm_mode == "off":
+        return matches, "stage1", None
+
+    if norm_mode == "offline":
+        reranker = reranker_getter() if reranker_getter is not None else None
+        kept, warn = verify_chunk_matches_offline(
+            section, chunk_text, matches, reranker, include_partial=include_partial
+        )
+        return kept, ("offline-cross-encoder" if warn is None else "stage1"), warn
+
+    resolved_key = resolve_gemini_api_key(api_key)
+    gemini_warning: str | None = None
+    if resolved_key:
+        kept, gemini_warning = verify_chunk_matches_with_gemini(
+            section=section,
+            chunk_text=chunk_text,
+            matches=matches,
+            api_key=resolved_key,
+            model_name=model_name,
+            include_partial=include_partial,
+            http_post=http_post,
+        )
+        if gemini_warning is None:
+            return kept, ("gemini-decision-2" if _is_decision_model(model_name) else "gemini"), None
+    else:
+        gemini_warning = "No Gemini API key configured"
+
+    if norm_mode == "gemini":
+        return matches, "stage1", gemini_warning
+
+    # Auto mode fallback: run local offline CrossEncoder so verification works with 0 external dependencies
+    if reranker_getter is not None:
+        try:
+            reranker = reranker_getter()
+        except Exception as exc:
+            return matches, "stage1", f"{gemini_warning}; offline verifier unavailable ({exc})."
+        kept, off_warn = verify_chunk_matches_offline(
+            section, chunk_text, matches, reranker, include_partial=include_partial
+        )
+        if off_warn is None:
+            clean_reason = gemini_warning.rstrip(".")
+            return (
+                kept,
+                "offline-cross-encoder",
+                f"{clean_reason}; verified offline with local Cross-Encoder.",
+            )
+        return matches, "stage1", f"{gemini_warning}; {off_warn}"
+
+    return matches, "stage1", gemini_warning
+
+
+_SUBITEM_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "which", "who",
+        "whom", "whose", "what", "when", "where", "why", "how", "are", "was",
+        "were", "been", "being", "have", "has", "had", "into", "onto", "upon",
+        "only", "correct", "following", "statement", "statements", "match",
+        "assertion", "reason", "both", "neither", "none", "true", "false",
+    }
+)
+
+
+def _meaningful_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", text.lower())
+        if len(tok) >= 2 and tok not in _SUBITEM_STOPWORDS
+    }
+
+
+def _best_sentence_evidence(chunk_text: str, query_tokens: set[str]) -> tuple[str, float]:
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", chunk_text) if s.strip()]
+    if not sentences:
+        return chunk_text[:220], 0.0
+    if not query_tokens:
+        return sentences[0][:220], 0.0
+
+    best_sent = sentences[0]
+    best_overlap = -1.0
+    for sent in sentences:
+        stoks = _meaningful_tokens(sent)
+        overlap = len(query_tokens & stoks) / len(query_tokens)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_sent = sent
+    return (best_sent[:240] + ("..." if len(best_sent) > 240 else "")), max(0.0, best_overlap)
+
+
+def analyze_question_subitems(
+    question: dict[str, Any],
+    chunks: list[dict[str, Any]],
+    reranker: Any = None,
+) -> list[dict[str, Any]]:
+    """Map each sub-item of a multi-part question to its best supporting textbook chunk."""
+    subitems = extract_question_subitems(question)
+    if len(subitems) < 2 or not chunks:
+        return []
+
+    chunk_passages = [
+        f"{ch.get('section', '')}: {ch.get('text', '')}".strip(": ").strip()
+        for ch in chunks
+    ]
+
+    ce_probs: list[list[float]] | None = None
+    if reranker is not None:
+        pairs = [
+            (passage, item["text"])
+            for item in subitems
+            for passage in chunk_passages
+        ]
+        try:
+            raw_scores = reranker.predict(
+                pairs,
+                batch_size=min(32, len(pairs)),
+                show_progress_bar=False,
+            )
+            num_chunks = len(chunks)
+            ce_probs = [
+                [
+                    _sigmoid(float(raw_scores[i * num_chunks + j]))
+                    for j in range(num_chunks)
+                ]
+                for i in range(len(subitems))
+            ]
+        except Exception:
+            ce_probs = None
+
+    results: list[dict[str, Any]] = []
+    for i, item in enumerate(subitems):
+        q_tokens = _meaningful_tokens(item["text"])
+        anchor_tokens = _meaningful_tokens(item.get("anchor", ""))
+        best_score = -1.0
+        best_prob = 0.0
+        best_overlap = 0.0
+        best_chunk: dict[str, Any] | None = None
+        best_snippet = ""
+
+        for j, ch in enumerate(chunks):
+            chunk_text = ch.get("text", "")
+            chunk_tokens = _meaningful_tokens(chunk_text)
+            if anchor_tokens and not (anchor_tokens & chunk_tokens):
+                # For match pairs, do not credit a chunk that never names the left-side entity
+                continue
+            snippet, sent_overlap = _best_sentence_evidence(chunk_text, q_tokens)
+            full_overlap = (
+                len(q_tokens & chunk_tokens) / len(q_tokens)
+                if q_tokens
+                else 0.0
+            )
+            overlap = max(sent_overlap, full_overlap * 0.9)
+            prob = ce_probs[i][j] if ce_probs is not None else 0.0
+            combined = max(prob, overlap * 0.85) if ce_probs is not None else overlap
+            if combined > best_score:
+                best_score = combined
+                best_prob = prob
+                best_overlap = overlap
+                best_chunk = ch
+                best_snippet = snippet
+
+        if ce_probs is not None:
+            if best_prob >= 0.45 or best_overlap >= 0.68:
+                status = "covered"
+            elif best_prob >= 0.15 or best_overlap >= 0.42:
+                status = "weak"
+            else:
+                status = "missing"
+        else:
+            if best_overlap >= 0.50:
+                status = "covered"
+            elif best_overlap >= 0.30:
+                status = "weak"
+            else:
+                status = "missing"
+
+        entry: dict[str, Any] = {
+            "label": item["label"],
+            "text": item["text"],
+            "status": status,
+            "confidence": round(float(max(0.0, best_score)), 3),
+        }
+        if status != "missing" and best_chunk is not None:
+            entry.update(
+                {
+                    "chunk_id": best_chunk.get("chunk_id"),
+                    "section": best_chunk.get("section", ""),
+                    "page_start": best_chunk.get("page_start"),
+                    "page_end": best_chunk.get("page_end"),
+                    "snippet": best_snippet,
+                }
+            )
+        results.append(entry)
     return results

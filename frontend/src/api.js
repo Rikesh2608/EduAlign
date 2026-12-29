@@ -155,6 +155,57 @@ export async function mapUploadStream({
   return readNdjsonStream(res, onProgress);
 }
 
+export async function inspectPdf(file) {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${API_BASE}/inspect/pdf`, {
+    method: "POST",
+    body: form,
+  });
+  return handleJson(res);
+}
+
+export async function verifyChunk({
+  section = "",
+  chunkText,
+  matches = [],
+  mode = "auto",
+  includePartial = true,
+  geminiApiKey = "",
+}) {
+  const res = await fetch(`${API_BASE}/verify/chunk`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      section,
+      chunk_text: chunkText,
+      matches,
+      mode,
+      include_partial: Boolean(includePartial),
+      gemini_api_key: geminiApiKey.trim() || null,
+    }),
+  });
+  return handleJson(res);
+}
+
+export async function analyzeQuestionSubitems({ question, chunks = [] }) {
+  const res = await fetch(`${API_BASE}/analyze/subitems`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      question,
+      chunks: chunks.map((ch) => ({
+        chunk_id: ch.chunk_id,
+        section: ch.section || "",
+        page_start: ch.page_start,
+        page_end: ch.page_end,
+        text: ch.text,
+      })),
+    }),
+  });
+  return handleJson(res);
+}
+
 export async function mapText({ title, text, topK = 5, subject = "", minScore = 0.40 }) {
   const res = await fetch(`${API_BASE}/map/text`, {
     method: "POST",

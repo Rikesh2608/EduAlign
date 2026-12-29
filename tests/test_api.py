@@ -50,6 +50,25 @@ class _FakeDenseIndex:
         return hits[:top_k]
 
 
+class _FakeOfflineVerifier:
+    """Deterministic lightweight CrossEncoder stand-in for offline verification tests."""
+
+    def predict(self, pairs, batch_size=16, show_progress_bar=False):
+        scores = []
+        for passage, q_text in pairs:
+            p_low = passage.lower()
+            low = q_text.lower()
+            if any(k in p_low and k in low for k in ("vellore", "sepoy", "civil disobedience")):
+                scores.append(2.2)
+            elif "non-cooperation" in low or "salt march" in low:
+                scores.append(2.5)  # sigmoid ~ 0.924 -> core_match
+            elif "chronology" in low:
+                scores.append(-0.8)  # sigmoid ~ 0.310 -> partial_match
+            else:
+                scores.append(-6.0)  # sigmoid ~ 0.002 -> irrelevant
+        return scores
+
+
 class TestEduAlignAPI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -83,6 +102,7 @@ class TestEduAlignAPI(unittest.TestCase):
             dense_index=None,
             pdf_dirs=(self.project_root,),
             model_name="test-mock",
+            offline_verifier=_FakeOfflineVerifier(),
         )
         self.client = TestClient(create_app(container=container))
 
@@ -175,6 +195,18 @@ class TestEduAlignAPI(unittest.TestCase):
             self.skipTest("NCERT textbook PDF not present")
 
         with self.ncert_pdf.open("rb") as fh:
+            inspect_res = self.client.post(
+                "/inspect/pdf",
+                files={"file": (self.ncert_pdf.name, fh, "application/pdf")},
+            )
+        self.assertEqual(inspect_res.status_code, 200)
+        inspect_data = inspect_res.json()
+        self.assertEqual(inspect_data["file_type"], "pdf")
+        self.assertGreater(inspect_data["pdf_total_pages"], 10)
+        self.assertEqual(inspect_data["default_start_page"], 1)
+        self.assertEqual(inspect_data["default_end_page"], 10)
+
+        with self.ncert_pdf.open("rb") as fh:
             res = self.client.post(
                 "/map/upload",
                 files={"file": (self.ncert_pdf.name, fh, "application/pdf")},
@@ -184,8 +216,33 @@ class TestEduAlignAPI(unittest.TestCase):
         data = res.json()
         self.assertEqual(data["file_type"], "pdf")
         self.assertEqual(data["total_pages"], 1)
+        self.assertEqual(data["start_page"], 11)
+        self.assertEqual(data["end_page"], 11)
+        self.assertEqual(data["pdf_total_pages"], inspect_data["pdf_total_pages"])
         self.assertGreaterEqual(data["num_chunks"], 1)
         self.assertEqual(len(data["chunks"][0]["matches"]), 3)
+
+        # Omitting start/end defaults to first 10 pages
+        with self.ncert_pdf.open("rb") as fh:
+            default_res = self.client.post(
+                "/map/upload",
+                files={"file": (self.ncert_pdf.name, fh, "application/pdf")},
+                data={"top_k": "2", "min_score": "0.0"},
+            )
+        self.assertEqual(default_res.status_code, 200)
+        default_data = default_res.json()
+        self.assertEqual(default_data["total_pages"], 10)
+        self.assertEqual(default_data["start_page"], 1)
+        self.assertEqual(default_data["end_page"], 10)
+
+        # Requesting >10 pages must be rejected cleanly
+        with self.ncert_pdf.open("rb") as fh:
+            too_wide = self.client.post(
+                "/map/upload",
+                files={"file": (self.ncert_pdf.name, fh, "application/pdf")},
+                data={"start_page": "1", "end_page": "11"},
+            )
+        self.assertEqual(too_wide.status_code, 400)
 
     def test_pdf_view_download_and_security(self):
         bad_ext = self.client.get("/pdfs/README.md")
@@ -239,6 +296,13 @@ class TestEduAlignAPI(unittest.TestCase):
         self.assertEqual(up_res.status_code, 200)
         up_events = [json.loads(line) for line in up_res.text.strip().splitlines() if line.strip()]
         self.assertEqual(up_events[0]["stage"], "extracting")
+        chunked_evt = next(e for e in up_events if e.get("stage") == "chunked")
+        self.assertIn("chunks", chunked_evt)
+        self.assertGreaterEqual(len(chunked_evt["chunks"]), 1)
+        self.assertFalse(chunked_evt["chunks"][0]["stage1_ready"])
+        matching_evt = next(e for e in up_events if e.get("stage") == "matching")
+        self.assertIn("ready_chunks", matching_evt)
+        self.assertTrue(matching_evt["ready_chunks"][0]["stage1_ready"])
         self.assertEqual(up_events[-1]["type"], "result")
         self.assertEqual(up_events[-1]["data"]["total_pages"], 2)
 
@@ -448,6 +512,205 @@ class TestEduAlignAPI(unittest.TestCase):
             http_post=lambda *a, **kw: _DecisionResp(200),
         )
         self.assertEqual([m["question"]["question_number"] for m in out_core["c1"][0]], [182])
+
+    def test_lazy_verify_chunk_endpoint_and_offline_fallback(self):
+        from unittest.mock import patch
+        from src.edualign.verifier import verify_chunk_with_fallback
+
+        matches = [
+            {
+                "score": 0.71,
+                "question": {
+                    "question_number": 182,
+                    "subject": "GS",
+                    "question_type": "mcq",
+                    "question_text": "Why was Non-Cooperation started?",
+                    "options": {"A": "Boycott"},
+                },
+            },
+            {
+                "score": 0.56,
+                "question": {
+                    "question_number": 132,
+                    "subject": "GS",
+                    "question_type": "order",
+                    "question_text": "Chronology: (1) Civil disobedience (2) Sepoy Mutiny",
+                    "options": {"A": "(4),(3),(2),(1)"},
+                },
+            },
+            {
+                "score": 0.45,
+                "question": {
+                    "question_number": 999,
+                    "subject": "GS",
+                    "question_type": "mcq",
+                    "question_text": "Unrelated topic on quantum mechanics",
+                    "options": {"A": "Planck"},
+                },
+            },
+        ]
+
+        # 1. Offline mode filters irrelevant hit and keeps core + partial
+        off_res = self.client.post(
+            "/verify/chunk",
+            json={
+                "section": "1.3 Why Non-cooperation?",
+                "chunk_text": "Non-cooperation began with boycott of courts and titles.",
+                "matches": matches,
+                "mode": "offline",
+                "include_partial": True,
+            },
+        )
+        self.assertEqual(off_res.status_code, 200)
+        off_body = off_res.json()
+        self.assertEqual(off_body["provider"], "offline-cross-encoder")
+        self.assertIsNone(off_body["warning"])
+        self.assertEqual([m["question"]["question_number"] for m in off_body["matches"]], [182, 132])
+        self.assertEqual(off_body["matches"][0]["ai_verdict"], "core_match")
+        self.assertEqual(off_body["matches"][1]["ai_verdict"], "partial_match")
+        self.assertIn("Offline Cross-Encoder", off_body["matches"][0]["ai_reason"])
+
+        # 2. Strict core-only drops partial matches too
+        strict_res = self.client.post(
+            "/verify/chunk",
+            json={
+                "section": "1.3 Why Non-cooperation?",
+                "chunk_text": "Non-cooperation began with boycott of courts and titles.",
+                "matches": matches,
+                "mode": "offline",
+                "include_partial": False,
+            },
+        )
+        self.assertEqual(strict_res.status_code, 200)
+        self.assertEqual([m["question"]["question_number"] for m in strict_res.json()["matches"]], [182])
+
+        # 3. Auto mode falls back to offline CrossEncoder when Gemini key is absent
+        with patch("src.edualign.verifier.resolve_gemini_api_key", return_value=None):
+            auto_res = self.client.post(
+                "/verify/chunk",
+                json={
+                    "section": "1.3 Why Non-cooperation?",
+                    "chunk_text": "Non-cooperation began with boycott of courts and titles.",
+                    "matches": matches,
+                    "mode": "auto",
+                    "include_partial": True,
+                },
+            )
+        self.assertEqual(auto_res.status_code, 200)
+        auto_body = auto_res.json()
+        self.assertEqual(auto_body["provider"], "offline-cross-encoder")
+        self.assertIn("verified offline", auto_body["warning"].lower())
+        self.assertEqual([m["question"]["question_number"] for m in auto_body["matches"]], [182, 132])
+
+        # 4. Auto mode falls back cleanly if Gemini API errors out (e.g., 429/quota)
+        class _FailResp:
+            status_code = 429
+
+            def json(self):
+                return {"error": {"message": "Quota exceeded"}}
+
+        kept, provider, warn = verify_chunk_with_fallback(
+            section="1.3 Why Non-cooperation?",
+            chunk_text="Non-cooperation began with boycott of courts and titles.",
+            matches=matches,
+            mode="auto",
+            api_key="dummy-key",
+            include_partial=True,
+            reranker_getter=lambda: _FakeOfflineVerifier(),
+            http_post=lambda *a, **kw: _FailResp(),
+        )
+        self.assertEqual(provider, "offline-cross-encoder")
+        self.assertIn("verified offline", warn.lower())
+        self.assertEqual([m["question"]["question_number"] for m in kept], [182, 132])
+
+    def test_analyze_subitems_across_multiple_chunks(self):
+        question = {
+            "question_number": 132,
+            "question_type": "order",
+            "question_text": (
+                "Arrange the following events in chronological order.\n"
+                "(1) Civil disobedience movement\n"
+                "(2) Sepoy Mutiny\n"
+                "(3) Vellore Mutiny\n"
+                "(4) South Indian Rebellion"
+            ),
+        }
+        chunks = [
+            {
+                "chunk_id": "book__c0001",
+                "section": "Early Revolts",
+                "page_start": 2,
+                "page_end": 2,
+                "text": "The Vellore Mutiny broke out in 1806 against new military dress regulations.",
+            },
+            {
+                "chunk_id": "book__c0002",
+                "section": "1857 Uprising",
+                "page_start": 5,
+                "page_end": 5,
+                "text": "The Sepoy Mutiny of 1857 began in Meerut and spread across northern India.",
+            },
+            {
+                "chunk_id": "book__c0003",
+                "section": "Gandhian Era",
+                "page_start": 9,
+                "page_end": 9,
+                "text": "Gandhi launched the Civil Disobedience Movement with the Salt March in 1930.",
+            },
+        ]
+        res = self.client.post(
+            "/analyze/subitems",
+            json={"question": question, "chunks": chunks},
+        )
+        self.assertEqual(res.status_code, 200)
+        items = res.json()["subitems"]
+        self.assertEqual(len(items), 4)
+        self.assertEqual(items[0]["chunk_id"], "book__c0003")
+        self.assertEqual(items[0]["status"], "covered")
+        self.assertEqual(items[1]["chunk_id"], "book__c0002")
+        self.assertEqual(items[1]["status"], "covered")
+        self.assertEqual(items[2]["chunk_id"], "book__c0001")
+        self.assertEqual(items[2]["status"], "covered")
+        self.assertEqual(items[3]["status"], "missing")
+
+        # Match pairs require left-side anchor entity to appear in chunk
+        match_q = {
+            "question_number": 90,
+            "question_type": "match",
+            "structured_stem": {
+                "kind": "match",
+                "rows": [
+                    {
+                        "left": "(1) Commensalism",
+                        "right": "One population benefits but second one is neither benefited nor affected.",
+                    },
+                    {
+                        "left": "(2) Mutualism",
+                        "right": "Two populations living together but neither affects nor benefits.",
+                    },
+                ],
+            },
+            "question_text": "(1) Commensalism\n(2) Mutualism",
+        }
+        m_res = self.client.post(
+            "/analyze/subitems",
+            json={
+                "question": match_q,
+                "chunks": [
+                    {
+                        "chunk_id": "p1",
+                        "section": "Pasted Passage",
+                        "page_start": 1,
+                        "page_end": 1,
+                        "text": "Commensalism describes about One population benefits but second one is neither benefited nor affected.",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(m_res.status_code, 200)
+        m_items = m_res.json()["subitems"]
+        self.assertEqual(m_items[0]["status"], "covered")
+        self.assertEqual(m_items[1]["status"], "missing")
 
 
 if __name__ == "__main__":

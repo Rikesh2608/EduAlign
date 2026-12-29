@@ -2,13 +2,15 @@ import json
 import os
 import tempfile
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+import pymupdf
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -30,11 +32,17 @@ from src.edualign.dense import (
 from src.edualign.hybrid import HybridRetriever
 from src.edualign.textbook import IMAGE_EXTS, extract_document_pages
 from src.edualign.verifier import (
+    DEFAULT_OFFLINE_VERIFIER_MODEL,
+    analyze_question_subitems,
+    load_offline_verifier,
     resolve_gemini_api_key,
+    verify_chunk_with_fallback,
     verify_chunks_batch_with_gemini,
 )
 
 ALLOWED_UPLOAD_EXTS = {".pdf"} | IMAGE_EXTS
+MAX_UPLOAD_PAGE_WINDOW = 10
+STREAM_STAGE1_BATCH_SIZE = 4
 
 
 @dataclass
@@ -47,9 +55,21 @@ class AppContainer:
     dense_index: DenseQdrantIndex | None
     pdf_dirs: tuple[Path, ...] = ()
     model_name: str = DEFAULT_MODEL_NAME
+    offline_verifier: Any = None
+    _verifier_lock: Lock = field(default_factory=Lock, repr=False)
 
 
 DEFAULT_MIN_SCORE = 0.40
+
+
+def _get_offline_verifier(container: AppContainer) -> Any:
+    """Lazy-load and cache the lightweight local CrossEncoder on first offline verification."""
+    if container.offline_verifier is not None:
+        return container.offline_verifier
+    with container._verifier_lock:
+        if container.offline_verifier is None:
+            container.offline_verifier = load_offline_verifier(DEFAULT_OFFLINE_VERIFIER_MODEL)
+    return container.offline_verifier
 
 
 class MapTextRequest(BaseModel):
@@ -61,6 +81,20 @@ class MapTextRequest(BaseModel):
     ai_verify: bool = Field(default=False)
     include_partial: bool = Field(default=True)
     gemini_api_key: str | None = Field(default=None)
+
+
+class VerifyChunkRequest(BaseModel):
+    section: str = Field(default="")
+    chunk_text: str = Field(..., min_length=1)
+    matches: list[dict[str, Any]] = Field(default_factory=list)
+    mode: Literal["auto", "gemini", "offline", "off"] = Field(default="auto")
+    include_partial: bool = Field(default=True)
+    gemini_api_key: str | None = Field(default=None)
+
+
+class AnalyzeSubitemsRequest(BaseModel):
+    question: dict[str, Any]
+    chunks: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def create_production_container(project_root: Path | None = None) -> AppContainer:
@@ -269,35 +303,81 @@ def _prepare_text_chunks(payload: MapTextRequest) -> list[dict[str, Any]]:
     ]
 
 
+def _resolve_pdf_page_window(
+    tmp_path: Path,
+    start_page: int | None,
+    end_page: int | None,
+) -> tuple[int, int, int]:
+    """Validate and resolve a bounded PDF page window (max MAX_UPLOAD_PAGE_WINDOW pages)."""
+    if start_page is not None and start_page < 1:
+        raise HTTPException(status_code=400, detail="start_page must be at least 1")
+    if end_page is not None and end_page < 1:
+        raise HTTPException(status_code=400, detail="end_page must be at least 1")
+
+    with pymupdf.open(tmp_path) as doc:
+        pdf_total_pages = len(doc)
+    if pdf_total_pages == 0:
+        raise HTTPException(status_code=400, detail="Uploaded PDF contains no pages")
+
+    if start_page is None and end_page is None:
+        eff_start = 1
+        eff_end = min(pdf_total_pages, MAX_UPLOAD_PAGE_WINDOW)
+    elif start_page is not None and end_page is None:
+        eff_start = start_page
+        eff_end = min(pdf_total_pages, start_page + MAX_UPLOAD_PAGE_WINDOW - 1)
+    elif start_page is None and end_page is not None:
+        eff_end = min(pdf_total_pages, end_page)
+        eff_start = max(1, eff_end - MAX_UPLOAD_PAGE_WINDOW + 1)
+    else:
+        assert start_page is not None and end_page is not None
+        if end_page < start_page:
+            raise HTTPException(status_code=400, detail="end_page must be greater than or equal to start_page")
+        span = end_page - start_page + 1
+        if span > MAX_UPLOAD_PAGE_WINDOW:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Select at most {MAX_UPLOAD_PAGE_WINDOW} pages per run (requested {span}).",
+            )
+        eff_start = start_page
+        eff_end = min(pdf_total_pages, end_page)
+
+    return pdf_total_pages, eff_start, eff_end
+
+
 def _extract_upload_chunks(
     raw_bytes: bytes,
     ext: str,
     filename: str,
     start_page: int | None,
     end_page: int | None,
-) -> tuple[list[dict[str, Any]], int, str]:
+) -> tuple[list[dict[str, Any]], int, str, int, int, int]:
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
             tmp.write(raw_bytes)
             tmp_path = Path(tmp.name)
 
+        if ext == ".pdf":
+            pdf_total_pages, eff_start, eff_end = _resolve_pdf_page_window(
+                tmp_path, start_page, end_page
+            )
+        else:
+            pdf_total_pages, eff_start, eff_end = 1, 1, 1
+
         pages = extract_document_pages(
             tmp_path,
-            start_page=start_page,
-            end_page=end_page,
+            start_page=eff_start if ext == ".pdf" else start_page,
+            end_page=eff_end if ext == ".pdf" else end_page,
         )
         if not pages:
-            lo = start_page or 1
-            hi = end_page or lo
-            raise HTTPException(status_code=400, detail=f"No pages found in range {lo}..{hi}")
+            raise HTTPException(status_code=400, detail=f"No pages found in range {eff_start}..{eff_end}")
 
         chunks = chunk_document_pages(pages, book_name=Path(filename).stem)
         if not chunks:
             raise HTTPException(status_code=422, detail="No readable text chunks extracted")
 
         file_type = "pdf" if ext == ".pdf" else "image"
-        return chunks, len(pages), file_type
+        return chunks, len(pages), file_type, pdf_total_pages, eff_start, eff_end
     finally:
         if tmp_path is not None and tmp_path.exists():
             os.unlink(tmp_path)
@@ -320,9 +400,25 @@ def _iter_chunk_progress_events(
     ai_verify: bool = False,
     include_partial: bool = True,
     gemini_api_key: str | None = None,
+    pdf_total_pages: int | None = None,
+    start_page: int | None = None,
+    end_page: int | None = None,
 ):
     total = len(chunks)
     action_label = "Matching & verifying" if ai_verify else "Matching"
+    doc_meta = {
+        "filename": filename,
+        "file_type": file_type,
+        "total_pages": total_pages,
+        "pdf_total_pages": pdf_total_pages if pdf_total_pages is not None else total_pages,
+        "start_page": start_page if start_page is not None else 1,
+        "end_page": end_page if end_page is not None else total_pages,
+        "num_chunks": total,
+    }
+    initial_chunks = _format_chunk_response([_build_mapped_chunk(ch, []) for ch in chunks])
+    for item in initial_chunks:
+        item["stage1_ready"] = False
+
     yield _ndjson_line(
         {
             "type": "progress",
@@ -331,17 +427,25 @@ def _iter_chunk_progress_events(
             "completed": 0,
             "total": total,
             "percent": base_percent,
+            "doc_meta": doc_meta,
+            "chunks": initial_chunks,
         }
     )
 
     stage1_end_percent = 82 if ai_verify else 99
     all_hits: list[list[dict[str, Any]]] = []
-    for start in range(0, total, FAST_STAGE1_BATCH_SIZE):
-        batch = chunks[start : start + FAST_STAGE1_BATCH_SIZE]
+    for start in range(0, total, STREAM_STAGE1_BATCH_SIZE):
+        batch = chunks[start : start + STREAM_STAGE1_BATCH_SIZE]
         batch_hits = _stage1_batch_search(batch, container, top_k, subject, min_score)
         all_hits.extend(batch_hits)
         done = start + len(batch)
         pct = base_percent + int(((stage1_end_percent - base_percent) * done) / max(1, total))
+        ready_chunks = _format_chunk_response(
+            [_build_mapped_chunk(ch, hits) for ch, hits in zip(batch, batch_hits)]
+        )
+        for item in ready_chunks:
+            item["stage1_ready"] = True
+
         yield _ndjson_line(
             {
                 "type": "progress",
@@ -350,6 +454,7 @@ def _iter_chunk_progress_events(
                 "completed": done,
                 "total": total,
                 "percent": min(stage1_end_percent, pct),
+                "ready_chunks": ready_chunks,
             }
         )
 
@@ -398,6 +503,9 @@ def _iter_chunk_progress_events(
                 "filename": filename,
                 "file_type": file_type,
                 "total_pages": total_pages,
+                "pdf_total_pages": pdf_total_pages if pdf_total_pages is not None else total_pages,
+                "start_page": start_page if start_page is not None else 1,
+                "end_page": end_page if end_page is not None else total_pages,
                 "num_chunks": len(mapped),
                 "chunks": _format_chunk_response(mapped),
             },
@@ -462,6 +570,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             "sql_questions": sql_count,
             "qdrant_vectors": qdrant_count,
             "gemini_configured": resolve_gemini_api_key() is not None,
+            "offline_verifier_model": DEFAULT_OFFLINE_VERIFIER_MODEL,
         }
 
     @application.get("/subjects")
@@ -615,6 +724,85 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
         return StreamingResponse(event_stream(), media_type="application/x-ndjson")
 
+    @application.post("/verify/chunk")
+    def verify_single_chunk(
+        payload: VerifyChunkRequest,
+        c: AppContainer = Depends(get_container),
+    ) -> dict[str, Any]:
+        verified, provider, warning = verify_chunk_with_fallback(
+            section=payload.section,
+            chunk_text=payload.chunk_text,
+            matches=payload.matches,
+            mode=payload.mode,
+            api_key=payload.gemini_api_key,
+            include_partial=payload.include_partial,
+            reranker_getter=lambda: _get_offline_verifier(c),
+        )
+        return {
+            "matches": verified,
+            "provider": provider,
+            "warning": warning,
+        }
+
+    @application.post("/analyze/subitems")
+    def analyze_subitems(
+        payload: AnalyzeSubitemsRequest,
+        c: AppContainer = Depends(get_container),
+    ) -> dict[str, Any]:
+        reranker = None
+        try:
+            reranker = _get_offline_verifier(c)
+        except Exception:
+            reranker = None
+        return {
+            "subitems": analyze_question_subitems(
+                question=payload.question,
+                chunks=payload.chunks,
+                reranker=reranker,
+            )
+        }
+
+    @application.post("/inspect/pdf")
+    async def inspect_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
+        filename = file.filename or "upload"
+        ext = Path(filename).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext}'. Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}",
+            )
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+        if ext != ".pdf":
+            return {
+                "filename": filename,
+                "file_type": "image",
+                "pdf_total_pages": 1,
+                "default_start_page": 1,
+                "default_end_page": 1,
+                "max_page_window": MAX_UPLOAD_PAGE_WINDOW,
+            }
+
+        try:
+            with pymupdf.open(stream=raw_bytes, filetype="pdf") as doc:
+                total = len(doc)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid PDF file: {exc}") from exc
+
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Uploaded PDF contains no pages")
+
+        return {
+            "filename": filename,
+            "file_type": "pdf",
+            "pdf_total_pages": total,
+            "default_start_page": 1,
+            "default_end_page": min(total, MAX_UPLOAD_PAGE_WINDOW),
+            "max_page_window": MAX_UPLOAD_PAGE_WINDOW,
+        }
+
     @application.post("/map/upload")
     async def map_upload(
         file: UploadFile = File(...),
@@ -646,7 +834,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-        chunks, total_pages, file_type = _extract_upload_chunks(
+        chunks, total_pages, file_type, pdf_total_pages, eff_start, eff_end = _extract_upload_chunks(
             raw_bytes, ext, filename, start_page, end_page
         )
         mapped = _map_chunks(
@@ -663,6 +851,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             "filename": filename,
             "file_type": file_type,
             "total_pages": total_pages,
+            "pdf_total_pages": pdf_total_pages,
+            "start_page": eff_start,
+            "end_page": eff_end,
             "num_chunks": len(mapped),
             "chunks": _format_chunk_response(mapped),
         }
@@ -710,7 +901,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 }
             )
             try:
-                chunks, total_pages, file_type = _extract_upload_chunks(
+                chunks, total_pages, file_type, pdf_total_pages, eff_start, eff_end = _extract_upload_chunks(
                     raw_bytes, ext, filename, start_page, end_page
                 )
             except HTTPException as exc:
@@ -733,9 +924,50 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 ai_verify=ai_verify,
                 include_partial=include_partial,
                 gemini_api_key=gemini_api_key,
+                pdf_total_pages=pdf_total_pages,
+                start_page=eff_start,
+                end_page=eff_end,
             )
 
         return StreamingResponse(event_stream(), media_type="application/x-ndjson")
+
+    @application.post("/verify/chunk")
+    def verify_single_chunk(
+        payload: VerifyChunkRequest,
+        c: AppContainer = Depends(get_container),
+    ) -> dict[str, Any]:
+        verified, provider, warning = verify_chunk_with_fallback(
+            section=payload.section,
+            chunk_text=payload.chunk_text,
+            matches=payload.matches,
+            mode=payload.mode,
+            api_key=payload.gemini_api_key,
+            include_partial=payload.include_partial,
+            reranker_getter=lambda: _get_offline_verifier(c),
+        )
+        return {
+            "matches": verified,
+            "provider": provider,
+            "warning": warning,
+        }
+
+    @application.post("/analyze/subitems")
+    def analyze_subitems(
+        payload: AnalyzeSubitemsRequest,
+        c: AppContainer = Depends(get_container),
+    ) -> dict[str, Any]:
+        reranker = None
+        try:
+            reranker = _get_offline_verifier(c)
+        except Exception:
+            reranker = None
+        return {
+            "subitems": analyze_question_subitems(
+                question=payload.question,
+                chunks=payload.chunks,
+                reranker=reranker,
+            )
+        }
 
     return application
 

@@ -136,6 +136,29 @@ class TestQuestionStruct(unittest.TestCase):
         self.assertIn("One population benefits", rows[0]["right"])
         self.assertEqual(rows[3]["left"], "(4) Competition")
 
+    def test_extract_question_subitems_all_multipart_types(self):
+        from src.edualign.question_struct import extract_question_subitems
+
+        ar = enrich_question(
+            {
+                "question_text": "Assertion [A]: Hydrogel melts under pressure.\nReason [R]: It reforms quickly.",
+                "options": {"A": "[A] is true", "E": "Answer not known"},
+            }
+        )
+        ar_items = extract_question_subitems(ar)
+        self.assertEqual([x["label"] for x in ar_items], ["Assertion [A]", "Reason [R]"])
+
+        order_q = enrich_question(
+            {
+                "question_text": "Arrange:\n(1) Vellore Mutiny\n(2) Sepoy Mutiny\n(3) Civil Disobedience",
+                "options": {"A": "(1), (2), (3)", "B": "(2), (1), (3)", "C": "(3), (2), (1)", "D": "(1), (3), (2)"},
+            }
+        )
+        order_items = extract_question_subitems(order_q)
+        self.assertEqual(len(order_items), 3)
+        self.assertEqual(order_items[0]["label"], "(1)")
+        self.assertIn("Vellore Mutiny", order_items[0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
