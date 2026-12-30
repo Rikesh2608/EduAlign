@@ -20,7 +20,7 @@ DEFAULT_OFFLINE_VERIFIER_MODEL = os.getenv(
     "cross-encoder/ms-marco-MiniLM-L-6-v2",
 )
 OFFLINE_CORE_THRESHOLD = 0.50
-OFFLINE_PARTIAL_THRESHOLD = 0.15
+OFFLINE_PARTIAL_THRESHOLD = 0.28
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
@@ -555,7 +555,7 @@ def verify_chunk_matches_offline(
         return matches, "Offline cross-encoder unavailable; showing Stage-1 matches."
 
     passage = f"{section}: {chunk_text}".strip(": ").strip()
-    pairs = [(passage, _format_question_for_judge(m["question"], include_number=False)) for m in matches]
+    pairs = [(_format_question_for_judge(m["question"], include_number=False), passage) for m in matches]
     try:
         raw_scores = reranker.predict(pairs, batch_size=min(16, len(pairs)), show_progress_bar=False)
     except Exception as exc:
@@ -710,7 +710,7 @@ def analyze_question_subitems(
     ce_probs: list[list[float]] | None = None
     if reranker is not None:
         pairs = [
-            (passage, item["text"])
+            (item["text"], passage)
             for item in subitems
             for passage in chunk_passages
         ]

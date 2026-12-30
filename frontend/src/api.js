@@ -23,8 +23,17 @@ export async function fetchHealth() {
   return handleJson(res);
 }
 
-export async function fetchSubjects() {
-  const res = await fetch(`${API_BASE}/subjects`);
+export async function fetchSubjects({
+  examCategory = "",
+  examName = "",
+  examYear = "",
+} = {}) {
+  const params = new URLSearchParams();
+  if (examCategory) params.set("exam_category", examCategory);
+  if (examName) params.set("exam_name", examName);
+  if (String(examYear).trim()) params.set("exam_year", String(examYear).trim());
+  const qs = params.toString();
+  const res = await fetch(`${API_BASE}/subjects${qs ? `?${qs}` : ""}`);
   return handleJson(res);
 }
 
@@ -33,14 +42,36 @@ export async function fetchExams() {
   return handleJson(res);
 }
 
+export async function fetchExamCategories() {
+  const res = await fetch(`${API_BASE}/exam-categories`);
+  const rows = await handleJson(res);
+  return (rows || []).map((row) => ({
+    ...row,
+    exam_category: row.exam_category || row.exam || "",
+  }));
+}
+
 export function getPdfUrl(filename, { page = null } = {}) {
   const base = `${API_BASE}/pdfs/${encodeURIComponent(filename)}`;
   return page ? `${base}#page=${page}` : base;
 }
 
+export async function checkPdfExists(filename) {
+  if (!filename) return false;
+  try {
+    const res = await fetch(`${API_BASE}/pdfs/exists/${encodeURIComponent(filename)}`);
+    if (!res.ok) return false;
+    const data = await res.json();
+    return Boolean(data?.available);
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchQuestions({
   subject = "",
   examName = "",
+  examCategory = "",
   examYear = "",
   search = "",
   limit = 500,
@@ -49,6 +80,7 @@ export async function fetchQuestions({
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (subject) params.set("subject", subject);
   if (examName) params.set("exam_name", examName);
+  if (examCategory) params.set("exam_category", examCategory);
   if (String(examYear).trim()) params.set("exam_year", String(examYear).trim());
   if (search.trim()) params.set("search", search.trim());
   const res = await fetch(`${API_BASE}/questions?${params.toString()}`);
@@ -102,6 +134,8 @@ export async function mapTextStream({
   text,
   topK = 5,
   subject = "",
+  exam = "",
+  examYear = "",
   minScore = 0.40,
   aiVerify = false,
   includePartial = true,
@@ -116,6 +150,8 @@ export async function mapTextStream({
       text,
       top_k: Number(topK),
       subject: subject || null,
+      exam: exam || null,
+      exam_year: String(examYear).trim() ? Number(examYear) : null,
       min_score: Number(minScore),
       ai_verify: Boolean(aiVerify),
       include_partial: Boolean(includePartial),
@@ -129,6 +165,8 @@ export async function mapUploadStream({
   file,
   topK = 5,
   subject = "",
+  exam = "",
+  examYear = "",
   minScore = 0.40,
   startPage = "",
   endPage = "",
@@ -144,11 +182,45 @@ export async function mapUploadStream({
   form.append("ai_verify", String(Boolean(aiVerify)));
   form.append("include_partial", String(Boolean(includePartial)));
   if (subject) form.append("subject", subject);
+  if (exam) form.append("exam", exam);
+  if (String(examYear).trim()) form.append("exam_year", String(examYear).trim());
   if (String(startPage).trim()) form.append("start_page", String(startPage).trim());
   if (String(endPage).trim()) form.append("end_page", String(endPage).trim());
   if (geminiApiKey.trim()) form.append("gemini_api_key", geminiApiKey.trim());
 
   const res = await fetch(`${API_BASE}/map/upload/stream`, {
+    method: "POST",
+    body: form,
+  });
+  return readNdjsonStream(res, onProgress);
+}
+
+export async function auditPaperStream({
+  file,
+  exam = "",
+  examYear = "",
+  subject = "",
+  minScore = 0.40,
+  startPage = "",
+  endPage = "",
+  topChunksPerQ = 3,
+  verifyMode = "auto",
+  includePartial = true,
+  onProgress,
+}) {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("min_score", String(minScore));
+  form.append("top_chunks_per_q", String(topChunksPerQ));
+  form.append("verify_mode", String(verifyMode));
+  form.append("include_partial", String(Boolean(includePartial)));
+  if (exam) form.append("exam", exam);
+  if (String(examYear).trim()) form.append("exam_year", String(examYear).trim());
+  if (subject) form.append("subject", subject);
+  if (String(startPage).trim()) form.append("start_page", String(startPage).trim());
+  if (String(endPage).trim()) form.append("end_page", String(endPage).trim());
+
+  const res = await fetch(`${API_BASE}/audit/paper/stream`, {
     method: "POST",
     body: form,
   });

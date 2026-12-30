@@ -27,6 +27,9 @@ class _FakeModel:
         return self._VecArray(rows)
 
 
+from src.edualign.question_struct import question_matches_exam
+
+
 class _FakeDenseIndex:
     """In-memory stand-in for Qdrant search_vector matching DenseQdrantIndex's contract."""
 
@@ -35,10 +38,18 @@ class _FakeDenseIndex:
     def __init__(self, questions: list[dict]):
         self.questions = questions
 
-    def search_vector(self, query_vector: list[float], top_k: int = 5, subject: str | None = None):
+    def search_vector(
+        self,
+        query_vector: list[float],
+        top_k: int = 5,
+        subject: str | None = None,
+        exam: str | None = None,
+    ):
         hits = []
         for idx, q in enumerate(self.questions):
             if subject and q.get("subject") != subject:
+                continue
+            if not question_matches_exam(q, exam):
                 continue
             text = question_to_text(q).lower()
             if query_vector[0] > 0.8 and ("civil disobedience" in text or "gandhi" in text):
@@ -55,7 +66,7 @@ class _FakeOfflineVerifier:
 
     def predict(self, pairs, batch_size=16, show_progress_bar=False):
         scores = []
-        for passage, q_text in pairs:
+        for q_text, passage in pairs:
             p_low = passage.lower()
             low = q_text.lower()
             if any(k in p_low and k in low for k in ("vellore", "sepoy", "civil disobedience")):
@@ -119,6 +130,17 @@ class TestEduAlignAPI(unittest.TestCase):
         self.assertEqual(subjects["General English"], 100)
         self.assertEqual(subjects["General Studies / Aptitude"], 99)
 
+        scoped = self.client.get(
+            "/subjects",
+            params={"exam_category": "TNPSC", "exam_name": "TNPSC Group II / IIA", "exam_year": 2025},
+        )
+        self.assertEqual(scoped.status_code, 200)
+        self.assertEqual({row["subject"]: row["count"] for row in scoped.json()}, subjects)
+
+        empty_scoped = self.client.get("/subjects", params={"exam_year": 1999})
+        self.assertEqual(empty_scoped.status_code, 200)
+        self.assertEqual(empty_scoped.json(), [])
+
     def test_questions_filter_and_search(self):
         exams_res = self.client.get("/exams")
         self.assertEqual(exams_res.status_code, 200)
@@ -128,11 +150,16 @@ class TestEduAlignAPI(unittest.TestCase):
                 {
                     "exam_name": "TNPSC Group II / IIA",
                     "exam_year": 2025,
+                    "exam_category": "TNPSC",
                     "source_pdf": "11_2025_GE_WITH_GS_GRP_II_IIA.pdf",
                     "count": 199,
                 }
             ],
         )
+
+        cats_res = self.client.get("/exam-categories")
+        self.assertEqual(cats_res.status_code, 200)
+        self.assertEqual(cats_res.json(), [{"exam": "TNPSC", "count": 199}])
 
         all_2025 = self.client.get(
             "/questions",
@@ -140,6 +167,10 @@ class TestEduAlignAPI(unittest.TestCase):
         )
         self.assertEqual(all_2025.status_code, 200)
         self.assertEqual(all_2025.json()["total"], 199)
+
+        cat_res = self.client.get("/questions", params={"exam_category": "TNPSC", "limit": 5})
+        self.assertEqual(cat_res.status_code, 200)
+        self.assertEqual(cat_res.json()["total"], 199)
         self.assertEqual(len(all_2025.json()["items"]), 199)
 
         empty_year = self.client.get("/questions", params={"exam_year": 2020})
@@ -183,6 +214,31 @@ class TestEduAlignAPI(unittest.TestCase):
         )
         self.assertEqual(unmatched_res.status_code, 200)
         self.assertEqual(unmatched_res.json()["chunks"][0]["matches"], [])
+
+        # Exam filter: TNPSC matches, unrelated exam family excludes all hits
+        tnpsc_res = self.client.post(
+            "/map/text",
+            json={
+                "title": "Salt March Exam Filter",
+                "text": "Mahatma Gandhi led the Salt March and launched the Civil Disobedience Movement in 1930.",
+                "top_k": 3,
+                "exam": "TNPSC",
+            },
+        )
+        self.assertEqual(tnpsc_res.status_code, 200)
+        self.assertGreaterEqual(len(tnpsc_res.json()["chunks"][0]["matches"]), 1)
+
+        upsc_res = self.client.post(
+            "/map/text",
+            json={
+                "title": "Salt March Exam Filter Miss",
+                "text": "Mahatma Gandhi led the Salt March and launched the Civil Disobedience Movement in 1930.",
+                "top_k": 3,
+                "exam": "UPSC",
+            },
+        )
+        self.assertEqual(upsc_res.status_code, 200)
+        self.assertEqual(upsc_res.json()["chunks"][0]["matches"], [])
 
     def test_map_upload_pdf_slice_and_reject_bad_ext(self):
         bad = self.client.post(
@@ -243,6 +299,35 @@ class TestEduAlignAPI(unittest.TestCase):
                 data={"start_page": "1", "end_page": "11"},
             )
         self.assertEqual(too_wide.status_code, 400)
+
+    def test_audit_paper_stream(self):
+        if not self.ncert_pdf.exists():
+            self.skipTest("NCERT textbook PDF not present")
+
+        with self.ncert_pdf.open("rb") as fh:
+            stream_res = self.client.post(
+                "/audit/paper/stream",
+                files={"file": (self.ncert_pdf.name, fh, "application/pdf")},
+                data={
+                    "exam": "TNPSC Group II / IIA",
+                    "exam_year": "2025",
+                    "start_page": "11",
+                    "end_page": "15",
+                    "verify_mode": "offline",
+                },
+            )
+        self.assertEqual(stream_res.status_code, 200)
+        events = [json.loads(line) for line in stream_res.text.splitlines() if line.strip()]
+        self.assertTrue(any(ev.get("type") == "progress" for ev in events))
+        final = next(ev["data"] for ev in events if ev.get("type") == "result")
+        self.assertEqual(final["total_paper_questions"], 199)
+        self.assertEqual(final["start_page"], 11)
+        self.assertEqual(final["end_page"], 15)
+        self.assertEqual(final["verification_provider"], "offline-cross-encoder")
+        self.assertGreaterEqual(len(final["matched_questions"]), 1)
+        qnums = [item["question"]["question_number"] for item in final["matched_questions"]]
+        self.assertIn(132, qnums)
+        self.assertIn("evidences", final["matched_questions"][0])
 
     def test_pdf_view_download_and_security(self):
         bad_ext = self.client.get("/pdfs/README.md")

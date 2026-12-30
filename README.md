@@ -6,26 +6,39 @@ EduAlign maps textbook chapters, study notes, or scanned textbook pages/images t
 
 ---
 
+## Indexed Question Library (`8,516` Questions)
+
+| Exam | Questions | Papers & Coverage |
+| :--- | :---: | :--- |
+| **TNPSC** | `3,500` | Group I, Group I/IA Prelims, Group II / IIA (Prelims & Mains), Group III-A, Group IV |
+| **JEE** | `1,589` | JEE Main Shift papers (2024–2026 Physics, Chemistry, Math) & JEE Advanced Paper 1/2 (2016–2023) |
+| **UPSC** | `1,287` | CSE Prelims GS-I (2015–2020, 2024–2026) & UPSC Mains GS-I, GS-II, GS-III (2013–2020) |
+| **NEET** | `1,260` | NEET UG 2025, Re-NEET 2026 & subject-wise Biology / Physics / Chemistry archive sets |
+| **GATE** | `880` | GATE CS (2018, 2021 Shift 1–2, 2022, 2023, 2024–2026 Set 1–2) & GATE DA (2024–2026) |
+
+*(Users select a specific **Exam** and **Paper**—with `All Years` supported—so candidate pools stay scoped and fast as new exams grow.)*
+
+---
+
 ## Architecture
 
-1. **Exam Paper Ingestion & Structuring (`src/edualign/ocr.py`, `src/edualign/parser.py`, `src/edualign/question_struct.py`, `src/edualign/eval_ocr.py`)**
-   - Audits and OCR-extracts scanned bilingual exam PDFs using `PyMuPDF` (`150 DPI` grayscale) and `RapidOCR` (`ch_PP-OCRv4_det` + `en_PP-OCRv5_rec`) with sliding-window horizontal line reconstruction.
-   - Parses and structures English exam questions cleanly (`3,500` questions indexed across `23` TNPSC exam PDFs: MCQ, match-the-following, assertion-reason, statement, chronology/order, and fill-in-the-blank), stripping boilerplate option noise from `search_text` and extracting checkable sub-items.
-   - Evaluates OCR accuracy quantitatively (`CER` / `WER` via Levenshtein distance).
+1. **Exam Paper Ingestion & Structuring (`src/edualign/ocr.py`, `src/edualign/parser.py`, `src/edualign/upsc_ingest.py`, `src/edualign/gate_ingest.py`, `src/edualign/question_struct.py`, `scripts/expand_exam_catalog.py`)**
+   - Audits and OCR-extracts scanned bilingual exam PDFs (`PyMuPDF` + `RapidOCR` / Windows OCR) and parses digital GATE/UPSC/NEET/JEE papers into a unified SQLAlchemy schema.
+   - Detects and cleans MCQ, match-the-following, assertion-reason, statement, chronology/order, code (`C`/`SQL`/`Python`), and fill-in-the-blank stems, stripping boilerplate option noise from `search_text` and extracting checkable sub-items.
 
 2. **Textbook & Upload Processing (`src/edualign/textbook.py`, `src/edualign/chunker.py`)**
-   - Handles both digital multi-column PDFs (reordering columns, filtering repeated running headers/footers, separating sidebars) and scanned PDFs / image uploads via `RapidOCR` fallback.
-   - Splits content at sentence boundaries into overlapping ~220-word chunks (`40`-word overlap) with section-heading context (`58` chunks extracted from NCERT Class 10 History Ch. 2).
+   - Enforces a **50 MB** upload cap (`EDUALIGN_MAX_UPLOAD_MB=50`) with chunked streaming reads and page-by-page extraction (`iter_document_pages`).
+   - Handles both digital multi-column PDFs and scanned PDFs/images via `RapidOCR` fallback, chunking at sentence boundaries (~220 words, `40`-word overlap) with section-heading context.
 
-3. **Two-Stage Hybrid Retrieval & Lazy Verification (`src/edualign/bm25.py`, `src/edualign/dense.py`, `src/edualign/hybrid.py`, `src/edualign/verifier.py`)**
-   - **Lexical & Semantic Stage 1:** Okapi BM25 (`0.3` weight) + `BAAI/bge-m3` (`1024`-d cosine vectors in local **Qdrant**, `0.7` weight) with batched convex score fusion, a calibrated **`0.40`** relevance gate, and matched sentence-span highlights (`matched_window`).
-   - **Lazy Active-Chunk Stage 2 Verification (`verifier.py`):** Verifies only the actively inspected chunk on click via **`gemini-decision-2`** (`v1beta/decisions`) with automatic **offline fallback** to a lightweight local Cross-Encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`) so filtering works with zero external API dependency.
-   - **Multi-Part Sub-Item Analysis:** Maps individual sub-items (`match` pairs, `order` events, `statement` items, `Assertion [A]` / `Reason [R]`) across loaded textbook chunks with anchor-entity gating for Match pairs.
+3. **Retrieval, Reverse Book Audit & Verification (`src/edualign/bm25.py`, `src/edualign/dense.py`, `src/edualign/hybrid.py`, `src/edualign/verifier.py`)**
+   - **Check My Book (`/audit/paper/stream`):** Global-IDF lexical shortlisting (`~0.5s`) + wave-streamed local Cross-Encoder scoring (`cross-encoder/ms-marco-MiniLM-L-6-v2`, first matches shown in `~5s`, full 20-page audit in `~21s` on CPU), with lazy on-demand AI verification (`POST /verify/chunk`).
+   - **Search by Page (`/map/upload/stream`, `/map/text/stream`):** Okapi BM25 (`0.3` weight) + `BAAI/bge-small-en-v1.5` (`384`-d cosine vectors in **Qdrant Local or Qdrant Cloud** via `QDRANT_URL` + `QDRANT_API_KEY`, `0.7` weight) with calibrated **`0.40`** relevance gate and lazy active-paragraph verification (`gemini-decision-2` with offline Cross-Encoder fallback).
+   - **Multi-Part Sub-Item Analysis (`/analyze/subitems`):** Maps individual sub-items across loaded textbook sections with anchor-entity gating.
 
-4. **Database, Streaming API & Web UI (`src/edualign/db.py`, `src/edualign/api.py`, `frontend/`)**
-   - **SQLAlchemy** relational storage (`data/edualign.db` SQLite by default; PostgreSQL-ready via `EDUALIGN_DATABASE_URL`) storing `exam_questions`.
-   - **FastAPI** endpoints: `/health`, `/subjects`, `/exams`, `/questions`, `/pdfs/{filename}`, `/inspect/pdf`, `/map/text`, `/map/upload`, `/map/text/stream`, `/map/upload/stream` (NDJSON incremental chunk streaming with bounded `10`-page windows), `/verify/chunk`, and `/analyze/subitems`.
-   - **React + Vite UI:** 10-page PDF windowing (`← Prev 10` / `Next 10 →`) with LRU browser session caching, **`By Chunk`** and **`By Question · Multi-Chunk`** evidence views, sub-item coverage table, skeleton loading animations, inline PDF page links, and a paginated Question Bank.
+4. **Database, Streaming API & React UI (`src/edualign/db.py`, `src/edualign/api.py`, `frontend/`, `Dockerfile`)**
+   - **SQLAlchemy** storage (`data/edualign.db` SQLite by default; PostgreSQL-ready via `EDUALIGN_DATABASE_URL`).
+   - **FastAPI** production hardening: env-driven `EDUALIGN_CORS_ORIGINS`, 50 MB streaming upload cap, per-IP rate limiting on `/verify/chunk` (`EDUALIGN_VERIFY_RPM`), `/pdfs/exists/{filename}` check, and optional static serving of `frontend/dist`.
+   - **React + Tailwind CSS v4 + Base UI (`frontend/`):** Home coverage overview, **Check My Book** (up to 20 pages, live streaming matches, expandable Book Proof), **Search by Page** (`By Section` / `By Question`, up to 10 pages or pasted notes), **Question Bank**, searchable fixed-size **Filters** modal, Markdown/Print export, and split PDF drawer with mobile fallback.
 
 ---
 
@@ -44,35 +57,35 @@ EduAlign maps textbook chapters, study notes, or scanned textbook pages/images t
 | `Hybrid RRF` | 0.513 | 0.808 | 0.338 | 0.885 | 0.923 | 0.834 | `0.07s` |
 | `Hybrid Convex` | 0.513 | **0.808** | 0.369 | **0.936** | **0.962** | **0.887** | `0.10s` |
 | `MaxSim + Convex` | 0.513 | **0.808** | 0.369 | **0.936** | 0.923 | 0.876 | `0.61s` |
-| `MaxSim + Gate(0.4)` *(Stage 1 default)* | **0.769** | 0.705 | **0.769** | 0.705 | 0.885 | 0.728 | `0.66s` |
+| `MaxSim + Gate(0.4)` | **0.769** | 0.705 | **0.769** | 0.705 | 0.885 | 0.728 | `0.66s` |
 
 ---
 
-## Quick Start
+## Quick Start & Cloud Deployment
 
-### 1. Python Environment
+### 1. Local Setup
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-```
-
-### 2. Build / Verify Data Pipeline (after placing exam & textbook PDFs in `data/raw/`)
-```powershell
-python -m src.edualign.ocr --pdf data/raw/11_2025_GE_WITH_GS_GRP_II_IIA.pdf --out data/interim/tnpsc_2025_ocr.jsonl
-python -m src.edualign.parser --input data/interim/tnpsc_2025_ocr.jsonl --output data/processed/tnpsc_2025_questions.json
+$env:PYTHONPATH="."
 python -m src.edualign.db
 python -m src.edualign.dense
 ```
 
-### 3. Run Tests & Benchmarks
-```powershell
-python -m unittest discover -s tests -v
-python -m src.edualign.eval_retrieval
+### 2. Optional Qdrant Cloud (No GPU Required)
+Set in `.env` before running `python -m src.edualign.dense` or starting FastAPI:
+```env
+QDRANT_URL=https://YOUR-CLUSTER.qdrant.io:6333
+QDRANT_API_KEY=your_qdrant_api_key
+EDUALIGN_EMBED_MODEL=BAAI/bge-small-en-v1.5
+EDUALIGN_QDRANT_COLLECTION=edualign_questions_v2
 ```
 
-### 4. Start Backend & React Frontend
+### 3. Run Tests & Start Locally
 ```powershell
+python -m unittest discover -s tests -v
+
 # Terminal 1: FastAPI (http://127.0.0.1:8000)
 uvicorn src.edualign.api:app --host 127.0.0.1 --port 8000
 
@@ -82,4 +95,8 @@ npm install
 npm run dev
 ```
 
-*(Set `EDUALIGN_DATABASE_URL=postgresql+psycopg://...` if connecting to a PostgreSQL instance instead of local SQLite.)*
+### 4. Docker Single-Container Build
+```bash
+docker build -t edualign .
+docker run -p 8000:8000 --env-file .env edualign
+```

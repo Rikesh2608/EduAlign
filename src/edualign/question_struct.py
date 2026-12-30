@@ -560,3 +560,35 @@ def extract_question_subitems(q: dict[str, Any]) -> list[dict[str, str]]:
             return items
 
     return []
+
+
+KNOWN_EXAM_FAMILIES = ("TNPSC", "UPSC", "GATE", "JEE", "NEET", "SSC", "IBPS", "RRB")
+
+
+def resolve_exam_category(question_or_name: dict[str, Any] | str) -> str:
+    """Derive a top-level exam family (e.g., TNPSC, UPSC, GATE, JEE, NEET) from metadata."""
+    if isinstance(question_or_name, dict):
+        explicit = str(
+            question_or_name.get("exam_category") or question_or_name.get("exam") or ""
+        ).strip()
+        if explicit:
+            return explicit
+        raw_name = str(question_or_name.get("exam_name") or "").strip()
+    else:
+        raw_name = str(question_or_name or "").strip()
+
+    if not raw_name:
+        return "Other"
+    upper = raw_name.upper()
+    for prefix in KNOWN_EXAM_FAMILIES:
+        if upper == prefix or upper.startswith(prefix + " ") or upper.startswith(prefix + "-"):
+            return prefix
+    return raw_name.split()[0]
+
+
+def question_matches_exam(q: dict[str, Any], exam: str | None) -> bool:
+    """Return True if question matches either an exam category (e.g. TNPSC) or exact exam_name."""
+    if not exam or not exam.strip():
+        return True
+    target = exam.strip()
+    return q.get("exam_name") == target or resolve_exam_category(q).lower() == target.lower()

@@ -128,8 +128,8 @@ class WindowsOcrSession:
         finally:
             self._tmp_dir.cleanup()
 
-    def ocr_image(self, gray_img: np.ndarray, wide_gap_px: int = 100) -> list[str]:
-        """Run Windows OCR on a grayscale image and return layout-grouped lines."""
+    def ocr_words(self, gray_img: np.ndarray) -> list[dict[str, Any]]:
+        """Run Windows OCR on a grayscale image and return raw word bounding boxes."""
         assert self._proc.stdin is not None and self._proc.stdout is not None
         self._seq += 1
         img_path = Path(self._tmp_dir.name) / f"page_{self._seq}.png"
@@ -154,8 +154,11 @@ class WindowsOcrSession:
         payload = json.loads(resp_line)
         if not payload.get("ok"):
             raise RuntimeError(f"Windows OCR error: {payload.get('error')}")
+        return payload.get("words") or []
 
-        words = payload.get("words") or []
+    def ocr_image(self, gray_img: np.ndarray, wide_gap_px: int = 100) -> list[str]:
+        """Run Windows OCR on a grayscale image and return layout-grouped lines."""
+        words = self.ocr_words(gray_img)
         if not words:
             return []
 

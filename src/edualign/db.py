@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, Float, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, select, text
+from sqlalchemy import JSON, Float, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, or_, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -168,16 +168,27 @@ def seed_exam_questions(session: Session, questions: list[dict[str, Any]]) -> in
     return added
 
 
+def exam_category_clause(exam_category: str):
+    """Build SQLAlchemy filter matching either an exam prefix or exact exam_name."""
+    cat = exam_category.strip()
+    return or_(
+        ExamQuestion.exam_name.ilike(cat),
+        ExamQuestion.exam_name.ilike(f"{cat} %"),
+        ExamQuestion.exam_name.ilike(f"{cat}-%"),
+    )
+
+
 def list_questions(
     session: Session,
     subject: str | None = None,
     exam_name: str | None = None,
+    exam_category: str | None = None,
     exam_year: int | None = None,
     search: str | None = None,
     limit: int = 500,
     offset: int = 0,
 ) -> tuple[int, list[ExamQuestion]]:
-    """Query stored exam questions with optional exam, year, subject, and search filters."""
+    """Query stored exam questions with optional exam, category, year, subject, and search filters."""
     stmt = select(ExamQuestion)
     count_stmt = select(func.count()).select_from(ExamQuestion)
 
@@ -187,6 +198,10 @@ def list_questions(
     if exam_name:
         stmt = stmt.where(ExamQuestion.exam_name == exam_name)
         count_stmt = count_stmt.where(ExamQuestion.exam_name == exam_name)
+    if exam_category and exam_category.strip():
+        cat_filter = exam_category_clause(exam_category)
+        stmt = stmt.where(cat_filter)
+        count_stmt = count_stmt.where(cat_filter)
     if exam_year is not None:
         stmt = stmt.where(ExamQuestion.exam_year == exam_year)
         count_stmt = count_stmt.where(ExamQuestion.exam_year == exam_year)

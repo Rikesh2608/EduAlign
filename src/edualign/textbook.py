@@ -110,12 +110,12 @@ def _ocr_fallback_lines(img, ocr_engine) -> list[str]:
     return [clean_block_text(line) for line in group_into_lines(triples) if line.strip()]
 
 
-def extract_document_pages(
+def iter_document_pages(
     input_path: Path,
     start_page: int | None = None,
     end_page: int | None = None,
-) -> list[dict]:
-    """Extract cleaned pages from any digital/scanned PDF or image file."""
+):
+    """Yield cleaned pages one by one from any digital/scanned PDF or image file."""
     input_path = Path(input_path)
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
@@ -127,18 +127,16 @@ def extract_document_pages(
         if img is None:
             raise FileNotFoundError(f"Could not read image: {input_path}")
         lines = _ocr_fallback_lines(img, create_ocr_engine())
-        return [
-            {
-                "pdf_page": 1,
-                "extraction_mode": "ocr",
-                "section": "Image Upload",
-                "ending_section": "Image Upload",
-                "main_paragraphs": lines,
-                "sidebar_paragraphs": [],
-            }
-        ]
+        yield {
+            "pdf_page": 1,
+            "extraction_mode": "ocr",
+            "section": "Image Upload",
+            "ending_section": "Image Upload",
+            "main_paragraphs": lines,
+            "sidebar_paragraphs": [],
+        }
+        return
 
-    pages = []
     current_section = "Chapter Start"
     ocr_engine = None
 
@@ -191,18 +189,23 @@ def extract_document_pages(
                     if page_section == "Chapter Start":
                         page_section = current_section
 
-            pages.append(
-                {
-                    "pdf_page": page_idx + 1,
-                    "extraction_mode": mode,
-                    "section": page_section,
-                    "ending_section": current_section,
-                    "main_paragraphs": main_texts,
-                    "sidebar_paragraphs": right_texts,
-                }
-            )
+            yield {
+                "pdf_page": page_idx + 1,
+                "extraction_mode": mode,
+                "section": page_section,
+                "ending_section": current_section,
+                "main_paragraphs": main_texts,
+                "sidebar_paragraphs": right_texts,
+            }
 
-    return pages
+
+def extract_document_pages(
+    input_path: Path,
+    start_page: int | None = None,
+    end_page: int | None = None,
+) -> list[dict]:
+    """Extract cleaned pages from any digital/scanned PDF or image file."""
+    return list(iter_document_pages(input_path, start_page=start_page, end_page=end_page))
 
 
 if __name__ == "__main__":

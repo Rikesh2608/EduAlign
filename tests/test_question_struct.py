@@ -159,6 +159,21 @@ class TestQuestionStruct(unittest.TestCase):
         self.assertEqual(order_items[0]["label"], "(1)")
         self.assertIn("Vellore Mutiny", order_items[0]["text"])
 
+    def test_resolve_exam_category_and_matching(self):
+        from src.edualign.question_struct import question_matches_exam, resolve_exam_category
+
+        self.assertEqual(resolve_exam_category({"exam_name": "TNPSC Group I Prelims"}), "TNPSC")
+        self.assertEqual(resolve_exam_category({"exam_name": "UPSC CSE Prelims"}), "UPSC")
+        self.assertEqual(resolve_exam_category({"exam_name": "GATE CS"}), "GATE")
+        self.assertEqual(resolve_exam_category({"exam_name": "JEE Main"}), "JEE")
+        self.assertEqual(resolve_exam_category({"exam_name": "NEET UG"}), "NEET")
+
+        q = {"exam_name": "TNPSC Group IV"}
+        self.assertTrue(question_matches_exam(q, None))
+        self.assertTrue(question_matches_exam(q, "TNPSC"))
+        self.assertTrue(question_matches_exam(q, "TNPSC Group IV"))
+        self.assertFalse(question_matches_exam(q, "UPSC"))
+
 
 if __name__ == "__main__":
     unittest.main()

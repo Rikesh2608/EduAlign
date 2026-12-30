@@ -1,6 +1,8 @@
 import json
 import os
 import tempfile
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,15 +12,18 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 import pymupdf
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.edualign.bm25 import BM25Index, question_to_text, tokenize
 from src.edualign.chunker import chunk_document_pages
 from src.edualign.db import (
     ExamQuestion,
     create_db_engine,
+    exam_category_clause,
     init_db,
     list_questions,
     seed_exam_questions,
@@ -29,8 +34,9 @@ from src.edualign.dense import (
     DenseQdrantIndex,
     load_embedding_model,
 )
-from src.edualign.hybrid import HybridRetriever
-from src.edualign.textbook import IMAGE_EXTS, extract_document_pages
+from src.edualign.hybrid import HybridRetriever, calibrated_bm25
+from src.edualign.question_struct import resolve_exam_category
+from src.edualign.textbook import IMAGE_EXTS, extract_document_pages, iter_document_pages
 from src.edualign.verifier import (
     DEFAULT_OFFLINE_VERIFIER_MODEL,
     analyze_question_subitems,
@@ -41,8 +47,52 @@ from src.edualign.verifier import (
 )
 
 ALLOWED_UPLOAD_EXTS = {".pdf"} | IMAGE_EXTS
+MAX_UPLOAD_MB = max(1, int(os.getenv("EDUALIGN_MAX_UPLOAD_MB", "50")))
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 MAX_UPLOAD_PAGE_WINDOW = 10
+MAX_AUDIT_PAGE_WINDOW = 20
 STREAM_STAGE1_BATCH_SIZE = 4
+VERIFY_RPM_LIMIT = max(5, int(os.getenv("EDUALIGN_VERIFY_RPM", "30")))
+
+_VERIFY_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+_VERIFY_RATE_LOCK = Lock()
+
+
+async def _read_upload_bytes(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    """Read an uploaded file incrementally and abort early with 413 if it exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024
+    while True:
+        part = await upload.read(chunk_size)
+        if not part:
+            break
+        total += len(part)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file is larger than the {max_bytes // (1024 * 1024)} MB limit.",
+            )
+        chunks.append(part)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    return data
+
+
+def _check_verify_rate_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    cutoff = now - 60.0
+    with _VERIFY_RATE_LOCK:
+        dq = _VERIFY_RATE_BUCKETS[client_ip]
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= VERIFY_RPM_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many AI verification requests. Please wait a minute and try again.",
+            )
+        dq.append(now)
 
 
 @dataclass
@@ -77,6 +127,8 @@ class MapTextRequest(BaseModel):
     title: str = Field(default="Pasted Passage", max_length=255)
     top_k: int = Field(default=5, ge=1, le=20)
     subject: str | None = Field(default=None)
+    exam: str | None = Field(default=None)
+    exam_year: int | None = Field(default=None)
     min_score: float = Field(default=DEFAULT_MIN_SCORE, ge=0.0, le=1.0)
     ai_verify: bool = Field(default=False)
     include_partial: bool = Field(default=True)
@@ -97,12 +149,57 @@ class AnalyzeSubitemsRequest(BaseModel):
     chunks: list[dict[str, Any]] = Field(default_factory=list)
 
 
+def load_catalog_questions(project_root: Path) -> list[dict[str, Any]]:
+    """Dynamically load and deduplicate all processed exam question bundles."""
+    processed_dir = project_root / "data" / "processed"
+    if not processed_dir.exists():
+        return []
+
+    candidate_files: list[Path] = []
+    tnpsc_path = processed_dir / "tnpsc_all_questions.json"
+    if not tnpsc_path.exists():
+        tnpsc_path = processed_dir / "tnpsc_2025_questions.json"
+    if tnpsc_path.exists():
+        candidate_files.append(tnpsc_path)
+
+    for path in sorted(processed_dir.glob("*_questions.json")):
+        if path.name in ("tnpsc_all_questions.json", "tnpsc_2025_questions.json"):
+            continue
+        if path not in candidate_files:
+            candidate_files.append(path)
+
+    exams_dir = processed_dir / "exams"
+    if exams_dir.exists() and len(candidate_files) <= 1:
+        candidate_files.extend(sorted(exams_dir.glob("*.json")))
+
+    questions: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int, int]] = set()
+    for file_path in candidate_files:
+        try:
+            loaded = json.loads(file_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(loaded, list):
+            continue
+        for q in loaded:
+            if not isinstance(q, dict) or not q.get("exam_name"):
+                continue
+            key = (
+                str(q.get("exam_name")),
+                int(q.get("exam_year") or 0),
+                int(q.get("question_number") or 0),
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            questions.append(q)
+    return questions
+
+
 def create_production_container(project_root: Path | None = None) -> AppContainer:
     """Initialize SQL DB, Qdrant index, BGE-M3 model, and HybridRetriever."""
     root = project_root or Path(__file__).resolve().parent.parent.parent
-    all_path = root / "data" / "processed" / "tnpsc_all_questions.json"
-    questions_path = all_path if all_path.exists() else root / "data" / "processed" / "tnpsc_2025_questions.json"
-    questions = json.loads(questions_path.read_text(encoding="utf-8"))
+    questions = load_catalog_questions(root)
 
     engine = create_db_engine(project_root=root)
     session_factory = init_db(engine)
@@ -110,10 +207,12 @@ def create_production_container(project_root: Path | None = None) -> AppContaine
         seed_exam_questions(session, questions)
 
     model = load_embedding_model(DEFAULT_MODEL_NAME)
-    dense_idx = DenseQdrantIndex(root / "data" / "qdrant", DEFAULT_COLLECTION)
+    qdrant_dir = Path(os.getenv("EDUALIGN_QDRANT_DIR", str(root / "data" / "qdrant_v2")))
+    dense_idx = DenseQdrantIndex(qdrant_dir, DEFAULT_COLLECTION)
     dense_idx.build_index(questions, model, rebuild=False)
     dense_idx.warm_cache()
     retriever = HybridRetriever(questions, dense_idx)
+    offline_verifier = load_offline_verifier(DEFAULT_OFFLINE_VERIFIER_MODEL)
 
     return AppContainer(
         session_factory=session_factory,
@@ -122,6 +221,7 @@ def create_production_container(project_root: Path | None = None) -> AppContaine
         dense_index=dense_idx,
         pdf_dirs=(root, root / "data" / "raw", root / "data" / "raw" / "exams"),
         model_name=DEFAULT_MODEL_NAME,
+        offline_verifier=offline_verifier,
     )
 
 
@@ -182,6 +282,8 @@ def _stage1_batch_search(
     top_k: int,
     subject: str | None,
     min_score: float,
+    exam: str | None = None,
+    exam_year: int | None = None,
 ) -> list[list[dict[str, Any]]]:
     queries = [ch["search_text"] for ch in chunks]
     batch_fn = getattr(container.retriever, "search_batch", None)
@@ -194,6 +296,8 @@ def _stage1_batch_search(
             fusion="convex",
             min_score=min_score,
             subject=subject,
+            exam=exam,
+            exam_year=exam_year,
             dense_low=0.34,
             dense_high=0.60,
         )
@@ -206,6 +310,8 @@ def _stage1_batch_search(
             use_maxsim=False,
             min_score=min_score,
             subject=subject,
+            exam=exam,
+            exam_year=exam_year,
             dense_low=0.34,
             dense_high=0.60,
         )
@@ -240,11 +346,15 @@ def _map_chunks(
     ai_verify: bool = False,
     include_partial: bool = True,
     gemini_api_key: str | None = None,
+    exam: str | None = None,
+    exam_year: int | None = None,
 ) -> list[dict[str, Any]]:
     if not chunks:
         return []
 
-    hits_per_chunk = _stage1_batch_search(chunks, container, top_k, subject, min_score)
+    hits_per_chunk = _stage1_batch_search(
+        chunks, container, top_k, subject, min_score, exam=exam, exam_year=exam_year
+    )
     verified_map: dict[str, tuple[list[dict[str, Any]], str | None]] = {}
     if ai_verify:
         candidates = [
@@ -307,8 +417,9 @@ def _resolve_pdf_page_window(
     tmp_path: Path,
     start_page: int | None,
     end_page: int | None,
+    max_window: int = MAX_UPLOAD_PAGE_WINDOW,
 ) -> tuple[int, int, int]:
-    """Validate and resolve a bounded PDF page window (max MAX_UPLOAD_PAGE_WINDOW pages)."""
+    """Validate and resolve a bounded PDF page window (max max_window pages)."""
     if start_page is not None and start_page < 1:
         raise HTTPException(status_code=400, detail="start_page must be at least 1")
     if end_page is not None and end_page < 1:
@@ -321,22 +432,22 @@ def _resolve_pdf_page_window(
 
     if start_page is None and end_page is None:
         eff_start = 1
-        eff_end = min(pdf_total_pages, MAX_UPLOAD_PAGE_WINDOW)
+        eff_end = min(pdf_total_pages, max_window)
     elif start_page is not None and end_page is None:
         eff_start = start_page
-        eff_end = min(pdf_total_pages, start_page + MAX_UPLOAD_PAGE_WINDOW - 1)
+        eff_end = min(pdf_total_pages, start_page + max_window - 1)
     elif start_page is None and end_page is not None:
         eff_end = min(pdf_total_pages, end_page)
-        eff_start = max(1, eff_end - MAX_UPLOAD_PAGE_WINDOW + 1)
+        eff_start = max(1, eff_end - max_window + 1)
     else:
         assert start_page is not None and end_page is not None
         if end_page < start_page:
             raise HTTPException(status_code=400, detail="end_page must be greater than or equal to start_page")
         span = end_page - start_page + 1
-        if span > MAX_UPLOAD_PAGE_WINDOW:
+        if span > max_window:
             raise HTTPException(
                 status_code=400,
-                detail=f"Select at most {MAX_UPLOAD_PAGE_WINDOW} pages per run (requested {span}).",
+                detail=f"Select at most {max_window} pages per run (requested {span}).",
             )
         eff_start = start_page
         eff_end = min(pdf_total_pages, end_page)
@@ -350,6 +461,7 @@ def _extract_upload_chunks(
     filename: str,
     start_page: int | None,
     end_page: int | None,
+    max_window: int = MAX_UPLOAD_PAGE_WINDOW,
 ) -> tuple[list[dict[str, Any]], int, str, int, int, int]:
     tmp_path: Path | None = None
     try:
@@ -359,7 +471,7 @@ def _extract_upload_chunks(
 
         if ext == ".pdf":
             pdf_total_pages, eff_start, eff_end = _resolve_pdf_page_window(
-                tmp_path, start_page, end_page
+                tmp_path, start_page, end_page, max_window=max_window
             )
         else:
             pdf_total_pages, eff_start, eff_end = 1, 1, 1
@@ -403,6 +515,8 @@ def _iter_chunk_progress_events(
     pdf_total_pages: int | None = None,
     start_page: int | None = None,
     end_page: int | None = None,
+    exam: str | None = None,
+    exam_year: int | None = None,
 ):
     total = len(chunks)
     action_label = "Matching & verifying" if ai_verify else "Matching"
@@ -436,7 +550,9 @@ def _iter_chunk_progress_events(
     all_hits: list[list[dict[str, Any]]] = []
     for start in range(0, total, STREAM_STAGE1_BATCH_SIZE):
         batch = chunks[start : start + STREAM_STAGE1_BATCH_SIZE]
-        batch_hits = _stage1_batch_search(batch, container, top_k, subject, min_score)
+        batch_hits = _stage1_batch_search(
+            batch, container, top_k, subject, min_score, exam=exam, exam_year=exam_year
+        )
         all_hits.extend(batch_hits)
         done = start + len(batch)
         pct = base_percent + int(((stage1_end_percent - base_percent) * done) / max(1, total))
@@ -538,14 +654,21 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
+    cors_origins = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    extra_cors = os.getenv("EDUALIGN_CORS_ORIGINS", "")
+    for origin in extra_cors.split(","):
+        cleaned = origin.strip().rstrip("/")
+        if cleaned and cleaned not in cors_origins:
+            cors_origins.append(cleaned)
+
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        ],
+        allow_origins=cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -569,16 +692,28 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             "model": c.model_name,
             "sql_questions": sql_count,
             "qdrant_vectors": qdrant_count,
+            "qdrant_mode": "cloud" if (c.dense_index is not None and c.dense_index.is_remote) else "local",
+            "max_upload_mb": MAX_UPLOAD_MB,
             "gemini_configured": resolve_gemini_api_key() is not None,
             "offline_verifier_model": DEFAULT_OFFLINE_VERIFIER_MODEL,
         }
 
     @application.get("/subjects")
-    def get_subjects(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    def get_subjects(
+        exam_category: str | None = Query(default=None),
+        exam_name: str | None = Query(default=None),
+        exam_year: int | None = Query(default=None),
+        db: Session = Depends(get_db),
+    ) -> list[dict[str, Any]]:
+        stmt = select(ExamQuestion.subject, func.count())
+        if exam_category and exam_category.strip():
+            stmt = stmt.where(exam_category_clause(exam_category))
+        if exam_name and exam_name.strip():
+            stmt = stmt.where(ExamQuestion.exam_name == exam_name.strip())
+        if exam_year is not None:
+            stmt = stmt.where(ExamQuestion.exam_year == exam_year)
         rows = db.execute(
-            select(ExamQuestion.subject, func.count())
-            .group_by(ExamQuestion.subject)
-            .order_by(ExamQuestion.subject)
+            stmt.group_by(ExamQuestion.subject).order_by(ExamQuestion.subject)
         ).all()
         return [{"subject": subj, "count": int(cnt)} for subj, cnt in rows]
 
@@ -598,11 +733,44 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             {
                 "exam_name": name,
                 "exam_year": int(year),
+                "exam_category": resolve_exam_category(name),
                 "source_pdf": src_pdf,
                 "count": int(cnt),
             }
             for name, year, src_pdf, cnt in rows
         ]
+
+    @application.get("/exam-categories")
+    def get_exam_categories(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+        rows = db.execute(
+            select(ExamQuestion.exam_name, func.count()).group_by(ExamQuestion.exam_name)
+        ).all()
+        counts: dict[str, int] = {}
+        for name, cnt in rows:
+            cat = resolve_exam_category(name)
+            counts[cat] = counts.get(cat, 0) + int(cnt)
+        return [
+            {"exam": cat, "count": cnt}
+            for cat, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+
+    @application.get("/pdfs/exists/{filename}")
+    def check_exam_pdf_exists(
+        filename: str,
+        c: AppContainer = Depends(get_container),
+    ) -> dict[str, Any]:
+        if (
+            "/" in filename
+            or "\\" in filename
+            or Path(filename).name != filename
+            or not filename.lower().endswith(".pdf")
+        ):
+            return {"available": False}
+        for base_dir in c.pdf_dirs:
+            candidate = (base_dir / filename).resolve()
+            if candidate.is_file() and candidate.is_relative_to(base_dir.resolve()):
+                return {"available": True}
+        return {"available": False}
 
     @application.get("/pdfs/{filename}")
     def get_exam_pdf(
@@ -653,6 +821,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     def get_questions(
         subject: str | None = Query(default=None),
         exam_name: str | None = Query(default=None),
+        exam_category: str | None = Query(default=None),
         exam_year: int | None = Query(default=None),
         search: str | None = Query(default=None),
         limit: int = Query(default=500, ge=1, le=2000),
@@ -663,6 +832,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             db,
             subject=subject,
             exam_name=exam_name,
+            exam_category=exam_category,
             exam_year=exam_year,
             search=search,
             limit=limit,
@@ -681,6 +851,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         c: AppContainer = Depends(get_container),
     ) -> dict[str, Any]:
         chunks = _prepare_text_chunks(payload)
+        normalized_exam = payload.exam.strip() if payload.exam and payload.exam.strip() else None
         mapped = _map_chunks(
             chunks,
             c,
@@ -690,6 +861,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             ai_verify=payload.ai_verify,
             include_partial=payload.include_partial,
             gemini_api_key=payload.gemini_api_key,
+            exam=normalized_exam,
+            exam_year=payload.exam_year,
         )
         return {
             "filename": payload.title,
@@ -705,6 +878,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         c: AppContainer = Depends(get_container),
     ) -> StreamingResponse:
         chunks = _prepare_text_chunks(payload)
+        normalized_exam = payload.exam.strip() if payload.exam and payload.exam.strip() else None
 
         def event_stream():
             yield from _iter_chunk_progress_events(
@@ -720,6 +894,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 ai_verify=payload.ai_verify,
                 include_partial=payload.include_partial,
                 gemini_api_key=payload.gemini_api_key,
+                exam=normalized_exam,
+                exam_year=payload.exam_year,
             )
 
         return StreamingResponse(event_stream(), media_type="application/x-ndjson")
@@ -727,8 +903,12 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     @application.post("/verify/chunk")
     def verify_single_chunk(
         payload: VerifyChunkRequest,
+        request: Request,
         c: AppContainer = Depends(get_container),
     ) -> dict[str, Any]:
+        if payload.mode in ("auto", "gemini"):
+            client_host = request.client.host if request.client else "unknown"
+            _check_verify_rate_limit(client_host)
         verified, provider, warning = verify_chunk_with_fallback(
             section=payload.section,
             chunk_text=payload.chunk_text,
@@ -771,9 +951,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 status_code=400,
                 detail=f"Unsupported file type '{ext}'. Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}",
             )
-        raw_bytes = await file.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        raw_bytes = await _read_upload_bytes(file)
 
         if ext != ".pdf":
             return {
@@ -808,6 +986,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         file: UploadFile = File(...),
         top_k: int = Form(default=5),
         subject: str | None = Form(default=None),
+        exam: str | None = Form(default=None),
+        exam_year: int | None = Form(default=None),
         min_score: float = Form(default=DEFAULT_MIN_SCORE),
         start_page: int | None = Form(default=None),
         end_page: int | None = Form(default=None),
@@ -830,9 +1010,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             )
 
         normalized_subject = subject.strip() if subject and subject.strip() else None
-        raw_bytes = await file.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        normalized_exam = exam.strip() if exam and exam.strip() else None
+        raw_bytes = await _read_upload_bytes(file)
 
         chunks, total_pages, file_type, pdf_total_pages, eff_start, eff_end = _extract_upload_chunks(
             raw_bytes, ext, filename, start_page, end_page
@@ -846,6 +1025,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             ai_verify=ai_verify,
             include_partial=include_partial,
             gemini_api_key=gemini_api_key,
+            exam=normalized_exam,
+            exam_year=exam_year,
         )
         return {
             "filename": filename,
@@ -863,6 +1044,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         file: UploadFile = File(...),
         top_k: int = Form(default=5),
         subject: str | None = Form(default=None),
+        exam: str | None = Form(default=None),
+        exam_year: int | None = Form(default=None),
         min_score: float = Form(default=DEFAULT_MIN_SCORE),
         start_page: int | None = Form(default=None),
         end_page: int | None = Form(default=None),
@@ -885,9 +1068,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             )
 
         normalized_subject = subject.strip() if subject and subject.strip() else None
-        raw_bytes = await file.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        normalized_exam = exam.strip() if exam and exam.strip() else None
+        raw_bytes = await _read_upload_bytes(file)
 
         def event_stream():
             yield _ndjson_line(
@@ -927,6 +1109,334 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 pdf_total_pages=pdf_total_pages,
                 start_page=eff_start,
                 end_page=eff_end,
+                exam=normalized_exam,
+                exam_year=exam_year,
+            )
+
+        return StreamingResponse(event_stream(), media_type="application/x-ndjson")
+
+    @application.post("/audit/paper/stream")
+    async def audit_paper_stream(
+        file: UploadFile = File(...),
+        exam: str | None = Form(default=None),
+        exam_year: int | None = Form(default=None),
+        subject: str | None = Form(default=None),
+        min_score: float = Form(default=DEFAULT_MIN_SCORE),
+        start_page: int | None = Form(default=None),
+        end_page: int | None = Form(default=None),
+        top_chunks_per_q: int = Form(default=3),
+        verify_mode: str = Form(default="auto"),
+        include_partial: bool = Form(default=True),
+        c: AppContainer = Depends(get_container),
+    ) -> StreamingResponse:
+        if not 0.0 <= min_score <= 1.0:
+            raise HTTPException(status_code=422, detail="min_score must be between 0.0 and 1.0")
+        if not 1 <= top_chunks_per_q <= 10:
+            raise HTTPException(status_code=422, detail="top_chunks_per_q must be between 1 and 10")
+
+        filename = file.filename or "upload"
+        ext = Path(filename).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '{ext}'. Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}",
+            )
+
+        normalized_exam = exam.strip() if exam and exam.strip() else None
+        normalized_subject = subject.strip() if subject and subject.strip() else None
+        norm_verify = (verify_mode or "auto").strip().lower()
+        raw_bytes = await _read_upload_bytes(file)
+
+        def _serialize_matches(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            serialized = []
+            for item in items:
+                q = item["question"]
+                serialized.append(
+                    {
+                        "best_score": item["best_score"],
+                        "best_page": item["best_page"],
+                        "best_verdict": item.get("best_verdict"),
+                        "evidences": item["evidences"],
+                        "question": {
+                            "exam_name": q["exam_name"],
+                            "exam_year": q["exam_year"],
+                            "subject": q["subject"],
+                            "question_number": q["question_number"],
+                            "question_text": q["question_text"],
+                            "question_type": q.get("question_type", "mcq"),
+                            "structured_stem": q.get("structured_stem"),
+                            "options": q.get("options", {}),
+                            "missing_options": q.get("missing_options", []),
+                            "source_pdf": q.get("source_pdf", ""),
+                            "page_number": q.get("page_number", 0),
+                        },
+                    }
+                )
+            return serialized
+
+        def event_stream():
+            yield _ndjson_line(
+                {
+                    "type": "progress",
+                    "stage": "extracting",
+                    "message": f"Reading pages from {filename}...",
+                    "completed": 0,
+                    "total": 0,
+                    "percent": 8,
+                }
+            )
+            tmp_path: Path | None = None
+            chunks: list[dict[str, Any]] = []
+            total_pages = 0
+            file_type = "pdf" if ext == ".pdf" else "image"
+            pdf_total_pages = 1
+            eff_start = 1
+            eff_end = 1
+            try:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+                    tmp.write(raw_bytes)
+                    tmp_path = Path(tmp.name)
+
+                if ext == ".pdf":
+                    pdf_total_pages, eff_start, eff_end = _resolve_pdf_page_window(
+                        tmp_path, start_page, end_page, max_window=MAX_AUDIT_PAGE_WINDOW
+                    )
+                pages: list[dict[str, Any]] = []
+                win_len = max(1, eff_end - eff_start + 1)
+                for pg in iter_document_pages(
+                    tmp_path,
+                    start_page=eff_start if ext == ".pdf" else start_page,
+                    end_page=eff_end if ext == ".pdf" else end_page,
+                ):
+                    pages.append(pg)
+                    if pg.get("extraction_mode") == "ocr" or len(pages) in (1, win_len):
+                        yield _ndjson_line(
+                            {
+                                "type": "progress",
+                                "stage": "extracting",
+                                "message": (
+                                    f"Scanning page {pg['pdf_page']}..."
+                                    if pg.get("extraction_mode") == "ocr"
+                                    else f"Read {len(pages)}/{win_len} pages..."
+                                ),
+                                "completed": len(pages),
+                                "total": win_len,
+                                "percent": min(30, 8 + int(22 * len(pages) / win_len)),
+                            }
+                        )
+                if not pages:
+                    yield _ndjson_line(
+                        {
+                            "type": "error",
+                            "detail": f"No pages found in range {eff_start}..{eff_end}",
+                        }
+                    )
+                    return
+                total_pages = len(pages)
+                chunks = chunk_document_pages(pages, book_name=Path(filename).stem)
+                if not chunks:
+                    yield _ndjson_line(
+                        {"type": "error", "detail": "No readable text chunks extracted"}
+                    )
+                    return
+            except HTTPException as exc:
+                yield _ndjson_line({"type": "error", "detail": str(exc.detail)})
+                return
+            except Exception as exc:
+                yield _ndjson_line({"type": "error", "detail": str(exc)})
+                return
+            finally:
+                if tmp_path is not None and tmp_path.exists():
+                    os.unlink(tmp_path)
+
+            total = len(chunks)
+            yield _ndjson_line(
+                {
+                    "type": "progress",
+                    "stage": "shortlisting",
+                    "message": f"Finding matching questions across {total} sections...",
+                    "completed": 0,
+                    "total": total,
+                    "percent": 32,
+                }
+            )
+
+            reranker = _get_offline_verifier(c)
+            import queue
+            import threading
+
+            batch_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+            def _on_wave(done_pairs: int, total_pairs: int, partial_items: list[dict[str, Any]]) -> None:
+                batch_q.put(("batch", (done_pairs, total_pairs, partial_items)))
+
+            def _run_audit_worker() -> None:
+                try:
+                    audit_res = c.retriever.fast_audit_paper_against_chunks(
+                        chunks=chunks,
+                        reranker=reranker,
+                        exam=normalized_exam,
+                        exam_year=exam_year,
+                        subject=normalized_subject,
+                        include_partial=include_partial,
+                        top_chunks_per_q=top_chunks_per_q,
+                        on_batch=_on_wave,
+                    )
+                    batch_q.put(("done", audit_res))
+                except Exception as exc:
+                    batch_q.put(("error", str(exc)))
+
+            worker = threading.Thread(target=_run_audit_worker, daemon=True)
+            worker.start()
+
+            audit: dict[str, Any] | None = None
+            while True:
+                kind, payload = batch_q.get()
+                if kind == "error":
+                    yield _ndjson_line({"type": "error", "detail": payload})
+                    return
+                if kind == "batch":
+                    done_p, total_p, partial_items = payload
+                    pct = 35 + int(58 * (done_p / max(1, total_p)))
+                    yield _ndjson_line(
+                        {
+                            "type": "progress",
+                            "stage": "matching",
+                            "message": f"Found {len(partial_items)} question{'s' if len(partial_items) != 1 else ''} so far ({done_p}/{total_p} checks)...",
+                            "completed": done_p,
+                            "total": total_p,
+                            "percent": min(95, pct),
+                            "start_page": eff_start,
+                            "end_page": eff_end,
+                            "pdf_total_pages": pdf_total_pages,
+                            "file_type": file_type,
+                            "partial_chunks": chunks if done_p == total_p else None,
+                            "partial_matches": _serialize_matches(partial_items),
+                        }
+                    )
+                elif kind == "done":
+                    audit = payload
+                    break
+            worker.join(timeout=1.0)
+            assert audit is not None
+
+            matched_items = audit["matched_questions"]
+            provider_used = "offline-cross-encoder"
+            ai_warning = None
+
+            # Run full-batch Gemini Decision 2 ONLY when explicitly requested ("gemini");
+            # default "auto" streams fast offline Cross-Encoder results (<15s) and uses
+            # on-demand per-question "Double-Check with AI" lazily so 20 pages never stall 2-3m.
+            if (
+                norm_verify == "gemini"
+                and matched_items
+                and resolve_gemini_api_key() is not None
+            ):
+                yield _ndjson_line(
+                    {
+                        "type": "progress",
+                        "stage": "verifying",
+                        "message": f"Verifying {len(matched_items)} candidate question{'s' if len(matched_items) != 1 else ''} with Gemini Decision 2...",
+                        "completed": total,
+                        "total": total,
+                        "percent": 78,
+                    }
+                )
+                chunk_lookup = {ch["chunk_id"]: ch for ch in chunks}
+                by_chunk_id: dict[str, list[dict[str, Any]]] = {}
+                for item in matched_items:
+                    q = item["question"]
+                    for ev in item["evidences"]:
+                        by_chunk_id.setdefault(ev["chunk_id"], []).append(
+                            {
+                                "question": q,
+                                "score": ev["score"],
+                                "matched_window": ev["matched_window"],
+                            }
+                        )
+                batch_inputs = [
+                    {
+                        "chunk_id": cid,
+                        "section": chunk_lookup[cid].get("section", ""),
+                        "text": chunk_lookup[cid]["text"],
+                        "matches": mlist,
+                    }
+                    for cid, mlist in by_chunk_id.items()
+                ]
+                verified_map = verify_chunks_batch_with_gemini(
+                    batch_inputs,
+                    include_partial=include_partial,
+                )
+                had_warning = False
+                kept_pairs: dict[tuple[str, str, int], dict[str, dict[str, Any]]] = {}
+                for cid, (kept_list, warn) in verified_map.items():
+                    if warn:
+                        had_warning = True
+                        ai_warning = warn
+                    for km in kept_list:
+                        q = km["question"]
+                        qk = (q["exam_name"], str(q["exam_year"]), int(q["question_number"]))
+                        kept_pairs.setdefault(qk, {})[cid] = km
+
+                if not had_warning:
+                    provider_used = "gemini-decision-2"
+                    refined: list[dict[str, Any]] = []
+                    for item in matched_items:
+                        q = item["question"]
+                        qk = (q["exam_name"], str(q["exam_year"]), int(q["question_number"]))
+                        cid_map = kept_pairs.get(qk)
+                        if not cid_map:
+                            continue
+                        new_evs = []
+                        for ev in item["evidences"]:
+                            km = cid_map.get(ev["chunk_id"])
+                            if not km:
+                                continue
+                            new_evs.append(
+                                {
+                                    **ev,
+                                    "ai_verdict": km.get("ai_verdict"),
+                                    "ai_reason": km.get("ai_reason"),
+                                }
+                            )
+                        if new_evs:
+                            best_v = (
+                                "core_match"
+                                if any(e.get("ai_verdict") == "core_match" for e in new_evs)
+                                else "partial_match"
+                            )
+                            refined.append(
+                                {
+                                    **item,
+                                    "best_verdict": best_v,
+                                    "evidences": new_evs,
+                                }
+                            )
+                    matched_items = refined
+
+            serialized_matches = _serialize_matches(matched_items)
+
+            yield _ndjson_line(
+                {
+                    "type": "result",
+                    "percent": 100,
+                    "data": {
+                        "filename": filename,
+                        "file_type": file_type,
+                        "total_pages": total_pages,
+                        "pdf_total_pages": pdf_total_pages,
+                        "start_page": eff_start,
+                        "end_page": eff_end,
+                        "num_chunks": total,
+                        "total_paper_questions": audit["total_paper_questions"],
+                        "unmatched_count": audit["total_paper_questions"] - len(serialized_matches),
+                        "candidates_evaluated": audit["candidates_evaluated"],
+                        "verification_provider": provider_used,
+                        "ai_warning": ai_warning,
+                        "matched_questions": serialized_matches,
+                        "chunks": chunks,
+                    },
+                }
             )
 
         return StreamingResponse(event_stream(), media_type="application/x-ndjson")
@@ -934,8 +1444,12 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     @application.post("/verify/chunk")
     def verify_single_chunk(
         payload: VerifyChunkRequest,
+        request: Request,
         c: AppContainer = Depends(get_container),
     ) -> dict[str, Any]:
+        if payload.mode in ("auto", "gemini"):
+            client_host = request.client.host if request.client else "unknown"
+            _check_verify_rate_limit(client_host)
         verified, provider, warning = verify_chunk_with_fallback(
             section=payload.section,
             chunk_text=payload.chunk_text,
@@ -968,6 +1482,10 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 reranker=reranker,
             )
         }
+
+    frontend_dist = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+    if frontend_dist.is_dir() and os.getenv("EDUALIGN_SERVE_FRONTEND", "1") != "0":
+        application.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="frontend")
 
     return application
 
